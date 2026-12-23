@@ -3,12 +3,12 @@
 .SYNOPSIS
 Exports ConnectWise PSA time entries CREATED during the previous day (regardless of the
 work date), downloads service/project ticket details and notes, scrubs HR records, and
-uploads JSON to SharePoint (CSV only if the matching JSON is missing) under <library>/<yyyy>/Week NN (MM-dd to MM-dd), the
+uploads JSON to SharePoint under <library>/<yyyy>/Week NN (MM-dd to MM-dd), the
 Monday-Sunday timesheet week that contains the report day. When the function runs on a
 Monday-Friday it also exports timesheets still in Pending Approval for the previous
 completed week into that week's folder, one file per timesheet containing all of its time
-entries (ConnectWise-Timesheet-<member>-<week start>.json; HR entries redacted). A timesheet
-is added only once: if its file already exists in the folder it is skipped.
+entries (ConnectWise-Timesheet-<member>-<week start>-<timesheet ID>.json; HR entries
+redacted). Existing ID-based files and matching legacy files are skipped.
 Output per day: ConnectWise-TimeEntries-<date>.{json,csv} (one row per time entry),
 ConnectWise-TicketActivity-<date>.{json,csv} (one row per ticket note, or per ticket with
 no notes; joins to time entries on ChargeToType + TicketNumber), and
@@ -17,9 +17,10 @@ ConnectWise-TimeEntries-<date>.manifest.json.
 .NOTES
 Runs as an Azure Functions Timer trigger daily and reports the previous day (default
 America/New_York). The timer fires at 04:00 and 05:00 UTC so one fire lands just after
-local midnight in both daylight and standard time; the other fire exports the same
-previous day again and overwrites the same files. The same applies to manual runs: invoke
-the function at any time and it exports the previous day, overwriting earlier output.
+local midnight in both daylight and standard time; the other scheduled fire is skipped.
+For other time zones, configure the timer schedule so a fire falls in the local midnight hour.
+Past-due invocations are processed to avoid missing a report. Manual invocations outside
+the midnight hour should use TimeEntryAudit_ReportDate.
 File names are per report day.
 To re-run an earlier day, set TimeEntryAudit_ReportDate=yyyy-MM-dd (must be before
 today), invoke the function, then remove the setting.
@@ -32,6 +33,13 @@ Configure these Function App settings:
 SharePoint uses certificate authentication with the shared Ms365 settings:
   Ms365_TenantId, Ms365_AuthAppId, Ms365_CertBase64 (PFX as base64), Ms365_CertPassword.
 The app registration needs write access to the Finance site (for example Sites.Selected).
+Timesheet metadata and filenames retain member identity; shared ticket content is retained
+and may contain information about HR even when the time entry is not classified as HR.
+Classification is heuristic and depends on configured member identifiers and returned fields.
+Incomplete exports are published where possible, then the invocation fails. Configure an
+Azure Monitor alert for failed invocations. The manifest is uploaded last and lists files
+actually uploaded; LocalFiles also lists staged CSVs. Kept local files are in the unique
+invocation directory printed in the log.
 Optional settings: TimeEntryAudit_HRMemberIdentifiers (comma-separated),
 TimeEntryAudit_HRDepartmentRegex, TimeEntryAudit_HRWorkRoleRegex,
 TimeEntryAudit_KeepLocalFiles (true/false), TimeEntryAudit_LocalStagingPath,
@@ -262,15 +270,15 @@ function Get-TicketNotes {
         try {
             $notes = $null
             $attempts = if ($type -eq 'ServiceTicket') {
-                @(@{ Path = "service/tickets/$id/notes"; Query = @{ orderBy = 'dateCreated asc' } })
+                @(@{ Path = "service/tickets/$id/notes"; Query = @{ orderBy = 'id asc' } })
             }
             else {
                 # Project ticket notes reject some query options with a 400. Retry without
                 # ordering, then fall back to the service ticket notes endpoint.
                 @(
-                    @{ Path = "project/tickets/$id/notes"; Query = @{ orderBy = 'dateCreated asc' } },
+                    @{ Path = "project/tickets/$id/notes"; Query = @{ orderBy = 'id asc' } },
                     @{ Path = "project/tickets/$id/notes"; Query = @{} },
-                    @{ Path = "service/tickets/$id/notes"; Query = @{ orderBy = 'dateCreated asc' } }
+                    @{ Path = "service/tickets/$id/notes"; Query = @{ orderBy = 'id asc' } }
                 )
             }
             $lastError = $null
@@ -315,22 +323,35 @@ function Convert-TicketNotesToText {
 
 function Test-IsHRRecord {
     param([object]$TimeEntry, [object]$MemberDetail)
-    $memberIdentifier = Get-PropertyValue $TimeEntry @('member.identifier')
-    if ($memberIdentifier -and $HRMemberIdentifiers -contains $memberIdentifier) { return $true }
+    foreach ($memberIdentifier in @(
+        (Get-PropertyValue $TimeEntry @('member.identifier')),
+        (Get-PropertyValue $MemberDetail @('identifier'))
+    )) {
+        if ($memberIdentifier -and $HRMemberIdentifiers -contains $memberIdentifier) { return $true }
+    }
 
-    $department = Get-PropertyValue $MemberDetail @(
+    $departmentPaths = @(
         'department.name','department.identifier','defaultDepartment.name','defaultDepartment.identifier',
         'businessUnit.name','title'
     )
-    $role = Get-PropertyValue $TimeEntry @('workRole.name','workRole.identifier','workType.name','workType.identifier')
-    $company = Get-PropertyValue $TimeEntry @('company.name','company.identifier')
-    return (($department -and $department -match $HRDepartmentRegex) -or
-            ($role -and $role -match $HRWorkRoleRegex) -or
-            ($company -and $company -match $HRDepartmentRegex))
+    foreach ($path in $departmentPaths) {
+        $value = Get-PropertyValue $MemberDetail @($path)
+        if ($value -and $value -match $HRDepartmentRegex) { return $true }
+    }
+    foreach ($path in @('workRole.name','workRole.identifier','workType.name','workType.identifier')) {
+        $value = Get-PropertyValue $TimeEntry @($path)
+        if ($value -and $value -match $HRWorkRoleRegex) { return $true }
+    }
+    foreach ($path in @('company.name','company.identifier')) {
+        $value = Get-PropertyValue $TimeEntry @($path)
+        if ($value -and $value -match $HRDepartmentRegex) { return $true }
+    }
+    return $false
 }
 
 function New-ExportRecord {
     param([object]$Entry, [object]$Member, [object]$Charge, [object[]]$TicketNotes, [bool]$IsHR)
+    $TicketNotes = @($TicketNotes | Where-Object { $null -ne $_ })
     $ticketNumber = if ($Entry.chargeToType -in @('ServiceTicket','ProjectTicket')) { $Entry.chargeToId } else { $null }
     $department = Get-PropertyValue $Member @('department.name','department.identifier','defaultDepartment.name','defaultDepartment.identifier','businessUnit.name')
 
@@ -408,7 +429,7 @@ function New-ExportRecord {
         TicketSummary = Get-PropertyValue $Charge @('summary','name','subject')
         TicketNotesCount = @($TicketNotes).Count
         TicketNotes = Convert-TicketNotesToText -Notes $TicketNotes
-        TicketNotesJson = if (@($TicketNotes).Count) { $TicketNotes | ConvertTo-Json -Depth 20 -Compress } else { '[]' }
+        TicketNotesJson = ConvertTo-Json -InputObject $TicketNotes -Depth 20 -Compress
         TicketStatus = Get-PropertyValue $Charge @('status.name','status.identifier')
         BoardOrProject = Get-PropertyValue $Charge @('board.name','project.name')
         TicketType = Get-PropertyValue $Charge @('type.name','type.identifier')
@@ -439,7 +460,7 @@ $authPlain = "$ConnectWiseCompanyId+$ConnectWisePublicKey`:$ConnectWisePrivateKe
 $authEncoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($authPlain))
 $script:CWHeaders = @{
     Authorization = "Basic $authEncoded"
-    ClientId = $ConnectWiseClientId`
+    ClientId = $ConnectWiseClientId
     Accept = "application/vnd.connectwise.com+json; version=$ConnectWiseApiVersion"
 }
 $script:MemberCache = @{}
@@ -472,7 +493,16 @@ if ($timerPastDue) {
 # Report day: the previous local day by default, or TimeEntryAudit_ReportDate (yyyy-MM-dd)
 # to re-run an earlier day. Remove that setting afterwards or the nightly run will
 # keep re-exporting it.
+function Test-ShouldRunAudit {
+    param([object]$Timer, [bool]$PastDue, [string]$ReportDateOverride, [datetime]$NowLocal)
+    return ($null -eq $Timer -or $PastDue -or $ReportDateOverride -or $NowLocal.Hour -eq 0)
+}
+
 $reportDateOverride = Get-Setting 'TimeEntryAudit_ReportDate'
+if (-not (Test-ShouldRunAudit -Timer $Timer -PastDue $timerPastDue -ReportDateOverride $reportDateOverride -NowLocal $nowLocal)) {
+    Write-Host "Skipping scheduled invocation outside the local midnight hour ($BusinessTimeZoneId)."
+    return
+}
 if ($reportDateOverride) {
     $parsedDate = [datetime]::MinValue
     if (-not [datetime]::TryParseExact($reportDateOverride.Trim(), 'yyyy-MM-dd', [cultureinfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$parsedDate)) {
@@ -520,7 +550,7 @@ $endApi = $windowEndUtc.UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
 # dateEntered is the creation timestamp. This intentionally does NOT filter timeStart/work date.
 $condition = "dateEntered >= [$startApi] and dateEntered < [$endApi]"
 Write-Host "Collecting time entries created on $($reportDate.ToString('yyyy-MM-dd')) between $startApi and $endApi (UTC)."
-$entries = @(Get-CWPagedCollection -RelativePath 'time/entries' -Query @{ conditions = $condition; orderBy = 'dateEntered asc' })
+$entries = @(Get-CWPagedCollection -RelativePath 'time/entries' -Query @{ conditions = $condition; orderBy = 'id asc' })
 
 $records = [System.Collections.Generic.List[object]]::new()
 foreach ($entry in $entries) {
@@ -584,89 +614,113 @@ function New-TicketActivityRows {
     }
 }
 
-New-Item -ItemType Directory -Path $LocalStagingPath -Force | Out-Null
-$reportStamp = $reportDate.ToString('yyyy-MM-dd')
-$fileStem = "ConnectWise-TimeEntries-$reportStamp"
-$jsonPath = Join-Path $LocalStagingPath "$fileStem.json"
-$csvPath = Join-Path $LocalStagingPath "$fileStem.csv"
-$manifestPath = Join-Path $LocalStagingPath "$fileStem.manifest.json"
-$activityStem = "ConnectWise-TicketActivity-$reportStamp"
-$activityJsonPath = Join-Path $LocalStagingPath "$activityStem.json"
-$activityCsvPath = Join-Path $LocalStagingPath "$activityStem.csv"
-$exportPaths = @($jsonPath, $csvPath, $activityJsonPath, $activityCsvPath, $manifestPath)
-
-# Daily report files go in the folder of the timesheet week that contains the report day.
-$reportWeek = Get-TimesheetWeek -Date $reportDate
-$reportFolder = Get-WeekFolderPath -Week $reportWeek
-$uploads = [System.Collections.Generic.List[object]]::new()
-foreach ($p in $exportPaths) { $uploads.Add([pscustomobject]@{ Path = $p; Folder = $reportFolder }) }
-
-# On the configured run days (default Monday-Friday) also export submitted timesheets that are
-# waiting approval (Pending Approval) for the previous completed week, one file per timesheet, into
-# that week's folder. The run day is the day after the report day.
-$runDay = $reportDate.AddDays(1)
-$pendingRunDays = @((Get-Setting 'TimeEntryAudit_PendingTimesheetRunDays' 'Monday,Tuesday,Wednesday,Thursday,Friday') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-$pendingTimesheets = @()
-$pendingWeek = $null
-if ($pendingRunDays -contains $runDay.DayOfWeek.ToString()) {
-    $pendingWeek = Get-TimesheetWeek -Date $runDay.AddDays(-7)
-    $pendingStatusRegex = Get-Setting 'TimeEntryAudit_PendingTimesheetStatusRegex' '(?i)^pending\s*approval$'
-    $sheetStartApi = $pendingWeek.Start.AddDays(-1).ToString('yyyy-MM-ddT00:00:00Z', [cultureinfo]::InvariantCulture)
-    $sheetEndApi = $pendingWeek.Start.AddDays(2).ToString('yyyy-MM-ddT00:00:00Z', [cultureinfo]::InvariantCulture)
-    Write-Host "Collecting Pending Approval timesheets for $($pendingWeek.FolderName)."
-    try {
-        # The wide dateStart window tolerates time zone offsets in the stored period start.
-        $sheets = @(Get-CWPagedCollection -RelativePath 'time/sheets' -Query @{ conditions = "dateStart >= [$sheetStartApi] and dateStart < [$sheetEndApi]"; orderBy = 'id asc' })
-        $pendingTimesheets = @($sheets | Where-Object { [string]$_.status -match $pendingStatusRegex })
-    }
-    catch {
-        Add-ExportWarning "Could not list Pending Approval timesheets for $($pendingWeek.FolderName). $($_.Exception.Message)"
-    }
-}
-
-function Export-TimesheetFile {
-    # One file per submitted timesheet containing every time entry on that timesheet.
-    param([object]$Sheet, [object]$Week, [string]$Path)
-    $entries = @(Get-CWPagedCollection -RelativePath 'time/entries' -Query @{ conditions = "timeSheet/id = $($Sheet.id)"; orderBy = 'timeStart asc' })
-    $timeEntries = [System.Collections.Generic.List[object]]::new()
-    foreach ($entry in $entries) {
-        $member = Get-MemberDetail -TimeEntry $entry
-        $isHR = Test-IsHRRecord -TimeEntry $entry -MemberDetail $member
-        $charge = if ($isHR) { $null } else { Get-ChargeDetail -TimeEntry $entry }
-        $timeEntries.Add([pscustomobject](New-ExportRecord -Entry $entry -Member $member -Charge $charge -TicketNotes @() -IsHR $isHR))
-    }
-    $doc = [ordered]@{
-        TimesheetId = $Sheet.id
-        MemberIdentifier = if ($Sheet.member) { $Sheet.member.identifier } else { $null }
-        MemberName = if ($Sheet.member) { $Sheet.member.name } else { $null }
-        Year = $Week.Year
-        Week = $Week.Week
-        DateStart = $Sheet.dateStart
-        DateEnd = $Sheet.dateEnd
-        Hours = $Sheet.hours
-        Approver = if ($Sheet.approver) { $Sheet.approver.name } else { $null }
-        Status = $Sheet.status
-        TimeEntryCount = $timeEntries.Count
-        TimeEntries = @($timeEntries.ToArray())
-    }
-    ConvertTo-Json -InputObject $doc -Depth 100 | Set-Content -Path $Path -Encoding utf8
-    return $timeEntries.Count
-}
-
-$activityRows = [System.Collections.Generic.List[object]]::new()
-foreach ($row in @(New-TicketActivityRows -Records @($records.ToArray()))) { $activityRows.Add($row) }
-
-ConvertTo-Json -InputObject @($records.ToArray()) -Depth 100 | Set-Content -Path $jsonPath -Encoding utf8
-$records | Select-Object * -ExcludeProperty FullTimeDetail,ChargeDetail | Export-Csv -Path $csvPath -NoTypeInformation -Encoding utf8
-ConvertTo-Json -InputObject @($activityRows.ToArray()) -Depth 20 | Set-Content -Path $activityJsonPath -Encoding utf8
-$activityRows | Export-Csv -Path $activityCsvPath -NoTypeInformation -Encoding utf8
-$timesheetResults = [System.Collections.Generic.List[object]]::new()
-
+$stagingDirectory = Join-Path $LocalStagingPath ([guid]::NewGuid().ToString('N'))
+$stagingCreated = $false
 try {
+    New-Item -ItemType Directory -Path $stagingDirectory -Force | Out-Null
+    $stagingCreated = $true
+    $reportStamp = $reportDate.ToString('yyyy-MM-dd')
+    $fileStem = "ConnectWise-TimeEntries-$reportStamp"
+    $jsonPath = Join-Path $stagingDirectory "$fileStem.json"
+    $csvPath = Join-Path $stagingDirectory "$fileStem.csv"
+    $manifestPath = Join-Path $stagingDirectory "$fileStem.manifest.json"
+    $activityStem = "ConnectWise-TicketActivity-$reportStamp"
+    $activityJsonPath = Join-Path $stagingDirectory "$activityStem.json"
+    $activityCsvPath = Join-Path $stagingDirectory "$activityStem.csv"
+    $exportPaths = @($jsonPath, $csvPath, $activityJsonPath, $activityCsvPath, $manifestPath)
+
+    # Daily report files go in the folder of the timesheet week that contains the report day.
+    $reportWeek = Get-TimesheetWeek -Date $reportDate
+    $reportFolder = Get-WeekFolderPath -Week $reportWeek
+    $uploads = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in @($jsonPath, $csvPath, $activityJsonPath, $activityCsvPath)) {
+        $uploads.Add([pscustomobject]@{ Path = $p; Folder = $reportFolder; TimesheetResult = $null })
+    }
+
+    # On the configured run days (default Monday-Friday) also export submitted timesheets that are
+    # waiting approval (Pending Approval) for the previous completed week, one file per timesheet, into
+    # that week's folder. The run day is the day after the report day.
+    $runDay = $reportDate.AddDays(1)
+    $pendingRunDays = @((Get-Setting 'TimeEntryAudit_PendingTimesheetRunDays' 'Monday,Tuesday,Wednesday,Thursday,Friday') -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $pendingTimesheets = @()
+    $pendingWeek = $null
+    if ($pendingRunDays -contains $runDay.DayOfWeek.ToString()) {
+        $pendingWeek = Get-TimesheetWeek -Date $runDay.AddDays(-7)
+        $pendingStatusRegex = Get-Setting 'TimeEntryAudit_PendingTimesheetStatusRegex' '(?i)^pending\s*approval$'
+        $sheetStartApi = $pendingWeek.Start.AddDays(-1).ToString('yyyy-MM-ddT00:00:00Z', [cultureinfo]::InvariantCulture)
+        $sheetEndApi = $pendingWeek.Start.AddDays(2).ToString('yyyy-MM-ddT00:00:00Z', [cultureinfo]::InvariantCulture)
+        Write-Host "Collecting Pending Approval timesheets for $($pendingWeek.FolderName)."
+        try {
+            # The wide dateStart window tolerates time zone offsets in the stored period start.
+            $sheets = @(Get-CWPagedCollection -RelativePath 'time/sheets' -Query @{ conditions = "dateStart >= [$sheetStartApi] and dateStart < [$sheetEndApi]"; orderBy = 'id asc' })
+            $pendingTimesheets = @($sheets | Where-Object { [string]$_.status -match $pendingStatusRegex })
+        }
+        catch {
+            Add-ExportWarning "Could not list Pending Approval timesheets for $($pendingWeek.FolderName). $($_.Exception.Message)"
+        }
+    }
+
+    function Export-TimesheetFile {
+        # One file per submitted timesheet containing every time entry on that timesheet.
+        param([object]$Sheet, [object]$Week, [string]$Path)
+        $entries = @(Get-CWPagedCollection -RelativePath 'time/entries' -Query @{ conditions = "timeSheet/id = $($Sheet.id)"; orderBy = 'id asc' })
+        $timeEntries = [System.Collections.Generic.List[object]]::new()
+        foreach ($entry in $entries) {
+            $member = Get-MemberDetail -TimeEntry $entry
+            $isHR = Test-IsHRRecord -TimeEntry $entry -MemberDetail $member
+            $charge = if ($isHR) { $null } else { Get-ChargeDetail -TimeEntry $entry }
+            $timeEntries.Add([pscustomobject](New-ExportRecord -Entry $entry -Member $member -Charge $charge -TicketNotes @() -IsHR $isHR))
+        }
+        $doc = [ordered]@{
+            TimesheetId = $Sheet.id
+            MemberIdentifier = if ($Sheet.member) { $Sheet.member.identifier } else { $null }
+            MemberName = if ($Sheet.member) { $Sheet.member.name } else { $null }
+            Year = $Week.Year
+            Week = $Week.Week
+            DateStart = $Sheet.dateStart
+            DateEnd = $Sheet.dateEnd
+            Hours = $Sheet.hours
+            Approver = if ($Sheet.approver) { $Sheet.approver.name } else { $null }
+            Status = $Sheet.status
+            TimeEntryCount = $timeEntries.Count
+            TimeEntries = @($timeEntries.ToArray())
+        }
+        ConvertTo-Json -InputObject $doc -Depth 100 | Set-Content -Path $Path -Encoding utf8
+        return $timeEntries.Count
+    }
+
+    function Test-SharePointFileExists {
+        param([string]$Url)
+        try {
+            return $null -ne (Get-PnPFile -Url $Url -AsListItem -ErrorAction Stop)
+        }
+        catch {
+            $exception = $_.Exception
+            while ($null -ne $exception) {
+                if ($exception -is [System.IO.FileNotFoundException]) { return $false }
+                if ($exception.PSObject.Properties['ServerErrorCode'] -and $exception.ServerErrorCode -eq -2147024894) { return $false }
+                if ($exception.PSObject.Properties['Response'] -and $null -ne $exception.Response -and
+                    $exception.Response.PSObject.Properties['StatusCode'] -and [int]$exception.Response.StatusCode -eq 404) { return $false }
+                $exception = $exception.InnerException
+            }
+            throw
+        }
+    }
+
+    $activityRows = [System.Collections.Generic.List[object]]::new()
+    foreach ($row in @(New-TicketActivityRows -Records @($records.ToArray()))) { $activityRows.Add($row) }
+
+    ConvertTo-Json -InputObject @($records.ToArray()) -Depth 100 | Set-Content -Path $jsonPath -Encoding utf8
+    $records | Select-Object * -ExcludeProperty FullTimeDetail,ChargeDetail | Export-Csv -Path $csvPath -NoTypeInformation -Encoding utf8
+    ConvertTo-Json -InputObject @($activityRows.ToArray()) -Depth 20 | Set-Content -Path $activityJsonPath -Encoding utf8
+    $activityRows | Export-Csv -Path $activityCsvPath -NoTypeInformation -Encoding utf8
+    $timesheetResults = [System.Collections.Generic.List[object]]::new()
+
     if (-not $SkipSharePointUpload) {
         $securePassword = ConvertTo-SecureString -String $CertificatePassword -AsPlainText -Force
         Connect-PnPOnline -Url $SharePointSiteUrl -ClientId $SharePointClientId -Tenant $TenantId -CertificateBase64Encoded $CertificateBase64 -CertificatePassword $securePassword
     }
+    $resolvedFolders = @{}
 
     # Each submitted (Pending Approval) timesheet is added once, when first seen: if its file is already
     # in the week folder it is skipped. A timesheet that is later rejected and resubmitted is not refreshed.
@@ -674,22 +728,36 @@ try {
         $pendingFolder = Get-WeekFolderPath -Week $pendingWeek
         foreach ($sheet in $pendingTimesheets) {
             $who = if ($sheet.member -and $sheet.member.identifier) { [string]$sheet.member.identifier } else { "member$($sheet.member.id)" }
-            $sheetName = ('ConnectWise-Timesheet-{0}-{1}.json' -f $who, $pendingWeek.Start.ToString('yyyy-MM-dd')) -replace '[^\w\.\-]', '_'
-            $result = [ordered]@{ TimesheetId = $sheet.id; Member = $who; File = $sheetName; Result = 'Pending' }
+            $legacyName = ('ConnectWise-Timesheet-{0}-{1}.json' -f $who, $pendingWeek.Start.ToString('yyyy-MM-dd')) -replace '[^\w\.\-]', '_'
+            $sheetName = ('ConnectWise-Timesheet-{0}-{1}-{2}.json' -f $who, $pendingWeek.Start.ToString('yyyy-MM-dd'), $sheet.id) -replace '[^\w\.\-]', '_'
+            $result = [pscustomobject][ordered]@{ TimesheetId = $sheet.id; Member = $who; File = $sheetName; Result = 'Pending'; TimeEntryCount = $null }
             try {
+                if ([string]$sheet.id -notmatch '^\d+$') { throw 'Timesheet ID is missing or invalid.' }
                 $exists = $false
                 if (-not $SkipSharePointUpload) {
-                    try { $exists = $null -ne (Get-PnPFile -Url "$pendingFolder/$sheetName" -AsListItem -ErrorAction Stop) } catch { $exists = $false }
+                    if (-not $resolvedFolders.ContainsKey($pendingFolder)) {
+                        Resolve-PnPFolder -SiteRelativePath $pendingFolder | Out-Null
+                        $resolvedFolders[$pendingFolder] = $true
+                    }
+                    $exists = Test-SharePointFileExists -Url "$pendingFolder/$sheetName"
+                    if (-not $exists -and (Test-SharePointFileExists -Url "$pendingFolder/$legacyName")) {
+                        $legacy = Get-PnPFile -Url "$pendingFolder/$legacyName" -AsString -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+                        if ($null -eq $legacy.TimesheetId) { throw "Legacy file '$legacyName' does not contain a timesheet ID." }
+                        if ([string]$legacy.TimesheetId -eq [string]$sheet.id) {
+                            $exists = $true
+                            $result.File = $legacyName
+                        }
+                    }
                 }
                 if ($exists) {
                     $result.Result = 'AlreadyExported'
                 }
                 else {
-                    $sheetPath = Join-Path $LocalStagingPath $sheetName
+                    $sheetPath = Join-Path $stagingDirectory $sheetName
                     $count = Export-TimesheetFile -Sheet $sheet -Week $pendingWeek -Path $sheetPath
                     $exportPaths += $sheetPath
-                    $uploads.Add([pscustomobject]@{ Path = $sheetPath; Folder = $pendingFolder })
-                    $result.Result = 'Exported'
+                    $uploads.Add([pscustomobject]@{ Path = $sheetPath; Folder = $pendingFolder; TimesheetResult = $result })
+                    $result.Result = 'Staged'
                     $result.TimeEntryCount = $count
                 }
             }
@@ -697,7 +765,36 @@ try {
                 $result.Result = 'Failed'
                 Add-ExportWarning "Could not export timesheet $($sheet.id) ($who). $($_.Exception.Message)"
             }
-            $timesheetResults.Add([pscustomobject]$result)
+            $timesheetResults.Add($result)
+        }
+    }
+
+    $uploadedFiles = [System.Collections.Generic.List[string]]::new()
+    $uploadResults = [System.Collections.Generic.List[object]]::new()
+    if (-not $SkipSharePointUpload) {
+        $uploads = @($uploads | Where-Object {
+            $_.Path -notlike '*.csv' -or -not (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($_.Path, '.json')))
+        })
+        foreach ($upload in $uploads) {
+            $fileName = [IO.Path]::GetFileName($upload.Path)
+            $uploadResult = [pscustomobject]@{ File = $fileName; Folder = $upload.Folder; Result = 'Pending' }
+            try {
+                if (-not $resolvedFolders.ContainsKey($upload.Folder)) {
+                    Resolve-PnPFolder -SiteRelativePath $upload.Folder | Out-Null
+                    $resolvedFolders[$upload.Folder] = $true
+                }
+                Add-PnPFile -Path $upload.Path -Folder $upload.Folder | Out-Null
+                $uploadedFiles.Add($fileName)
+                $uploadResult.Result = 'Uploaded'
+                if ($null -ne $upload.TimesheetResult) { $upload.TimesheetResult.Result = 'Uploaded' }
+                Write-Host "Uploaded $fileName to $($upload.Folder)"
+            }
+            catch {
+                $uploadResult.Result = 'Failed'
+                if ($null -ne $upload.TimesheetResult) { $upload.TimesheetResult.Result = 'Failed' }
+                Add-ExportWarning "Could not upload '$fileName' to '$($upload.Folder)'. $($_.Exception.Message)"
+            }
+            $uploadResults.Add($uploadResult)
         }
     }
 
@@ -719,22 +816,17 @@ try {
             PendingCount = @($pendingTimesheets).Count
             Results = @($timesheetResults.ToArray())
         }
-        Files = @($exportPaths | ForEach-Object { [IO.Path]::GetFileName($_) })
+        Files = @($uploadedFiles.ToArray())
+        LocalFiles = @($exportPaths | ForEach-Object { [IO.Path]::GetFileName($_) })
+        UploadResults = @($uploadResults.ToArray())
     }
+    if (-not $SkipSharePointUpload) { $manifest.Files += [IO.Path]::GetFileName($manifestPath) }
     $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path $manifestPath -Encoding utf8
 
     if (-not $SkipSharePointUpload) {
-        # Only JSON is uploaded; a CSV is uploaded only when its JSON counterpart is missing.
-        $uploads = @($uploads | Where-Object {
-            $_.Path -notlike '*.csv' -or -not (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($_.Path, '.json')))
-        })
-        foreach ($folder in @($uploads | Select-Object -ExpandProperty Folder -Unique)) {
-            Resolve-PnPFolder -SiteRelativePath $folder | Out-Null
-        }
-        foreach ($upload in $uploads) {
-            Add-PnPFile -Path $upload.Path -Folder $upload.Folder | Out-Null
-            Write-Host "Uploaded $([IO.Path]::GetFileName($upload.Path)) to $($upload.Folder)"
-        }
+        if (-not $resolvedFolders.ContainsKey($reportFolder)) { Resolve-PnPFolder -SiteRelativePath $reportFolder | Out-Null }
+        Add-PnPFile -Path $manifestPath -Folder $reportFolder | Out-Null
+        Write-Host "Uploaded $([IO.Path]::GetFileName($manifestPath)) to $reportFolder"
     }
 }
 finally {
@@ -743,14 +835,18 @@ finally {
         # Connect-PnPOnline failed); never let that mask the original error.
         try { Disconnect-PnPOnline } catch { Write-Verbose "Disconnect-PnPOnline: $($_.Exception.Message)" }
     }
-    if (-not $KeepLocalFiles) {
+    if ($stagingCreated -and -not $KeepLocalFiles) {
         try {
-            Remove-Item -Path $exportPaths -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $stagingDirectory -Recurse -Force -ErrorAction Stop
         }
         catch {
-            Write-Warning "Could not remove staged export files from '$LocalStagingPath'. Check the Function App temporary storage and access permissions. $($_.Exception.Message)"
+            Add-ExportWarning "Could not remove staged export files from '$stagingDirectory'. Check the Function App temporary storage and access permissions. $($_.Exception.Message)"
         }
     }
+    elseif ($stagingCreated) { Write-Host "Local export files retained in '$stagingDirectory'." }
 }
 
+if ($script:Warnings.Count -gt 0) {
+    throw "Export completed with $($script:Warnings.Count) warning(s). Review the manifest and function logs."
+}
 Write-Host "Complete. Exported $($records.Count) entries; HR-redacted: $(@($records | Where-Object HRRedacted).Count); warnings: $($script:Warnings.Count)."
