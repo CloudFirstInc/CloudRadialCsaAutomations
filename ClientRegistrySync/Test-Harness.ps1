@@ -3,6 +3,7 @@
 $ErrorActionPreference='Stop'
 $runPath=Join-Path $PSScriptRoot 'run.ps1'
 $expectedGraphRoot='https://graph.mock/v1.0/sites/palaisparc.sharepoint.com,09ea010c-b09f-43bc-9e3d-c639dbb567ff,d0fcfb5e-2b02-4669-b6a9-a48d70096441/lists/aa1a4f9e-0b4d-425a-9b38-bbde809b2a0a/items'
+$expectedUrl42='https://na.myconnectwise.net/v4_6_release/services/system_io/router/openrecord.rails?locale=en_US&recordType=CompanyFV&recid=42&companyName=cloudfirst'
 $settingNames=@(
  'ConnectWisePsa_ApiBaseUrl','ConnectWisePsa_ApiCompanyId','ConnectWisePsa_ApiPublicKey',
  'ConnectWisePsa_ApiPrivateKey','ConnectWisePsa_ApiClientId','ConnectWisePsa_ApiVersion',
@@ -28,6 +29,7 @@ function Reset-TestScenario([string]$Scenario='dry-create'){
  $global:RegistrySyncCalls=[Collections.Generic.List[object]]::new()
  $global:RegistrySyncTokenCalls=0
  $global:RegistrySyncConnected=$false
+ $global:RegistrySyncSavedLink=$null
 }
 function Invoke-RetrySleep { }
 function Start-Sleep {param($Seconds)}
@@ -94,33 +96,67 @@ function Invoke-RestMethod {
     'active-variant' {' active '}
     default {'Active'}
    }
-   return ,@([pscustomobject]@{id=42;name='Example Client';identifier='example';status=[pscustomobject]@{name=$status}},
+   $id=switch($global:RegistrySyncScenario){
+    'invalid-zero' {0}
+    'invalid-negative' {-1}
+    'invalid-string' {'abc'}
+    'invalid-missing' {$null}
+    'invalid-overflow' {'99999999999999999999999'}
+    default {42}
+   }
+   return ,@([pscustomobject]@{id=$id;name='Example Client';identifier='example';status=[pscustomobject]@{name=$status}},
     [pscustomobject]@{id=43;name='Inactive Client';identifier='inactive';status=[pscustomobject]@{name='Inactive'}})
   }
   return ,@()
  }
  if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/(42|20385)/typeAssociations'){
-  if($global:RegistrySyncScenario -eq 'city-wrong-type'){return ,@([pscustomobject]@{type=[pscustomobject]@{id=5}})}
+  if($global:RegistrySyncScenario -in @('city-wrong-type','wrong-type')){return ,@([pscustomobject]@{type=[pscustomobject]@{id=5}})}
   return ,@([pscustomobject]@{type=[pscustomobject]@{id=5}},[pscustomobject]@{type=[pscustomobject]@{id=10}})
  }
  if(([string]$Uri).StartsWith("$expectedGraphRoot`?")){
+  if($Uri -notlike '*ConnectWiseCompanyURL*'){throw 'Graph query did not select the hyperlink field'}
   if($global:RegistrySyncScenario -eq 'graph-denied'){throw 'Mock Graph 403'}
-  if($global:RegistrySyncScenario -in @('update','inactive','city-pilot')){
+  if($global:RegistrySyncScenario -eq 'duplicate-registry'){
+   return [pscustomobject]@{value=@(
+    [pscustomobject]@{id='7';fields=[pscustomobject]@{ConnectWiseCompanyID='42'}},
+    [pscustomobject]@{id='8';fields=[pscustomobject]@{ConnectWiseCompanyID='42'}}
+   )}
+  }
+  if($global:RegistrySyncScenario -in @('update','inactive','city-pilot','link-missing','link-correct','link-wrong','link-unexpected','verify-bad-update','dry-link')){
+   $name=if($global:RegistrySyncScenario -in @('update','inactive','city-pilot')){'Old Name'}else{'Example Client'}
+   $identifier=if($global:RegistrySyncScenario -in @('update','inactive','city-pilot')){'old-id'}else{'example'}
+   $link=switch($global:RegistrySyncScenario){
+    {$_ -in @('update','link-correct')} {[pscustomobject]@{Url=$expectedUrl42;Description='Existing description'}}
+    {$_ -in @('link-wrong','verify-bad-update')} {[pscustomobject]@{Url='https://wrong.example/';Description='Old link'}}
+    'link-unexpected' {'https://unexpected.example/'}
+    default {$null}
+   }
    return [pscustomobject]@{value=@([pscustomobject]@{
     id='7';fields=[pscustomobject]@{
-     Title='Old Name';ConnectWiseCompanyID='42';ClientName='Old Name';ConnectWiseCompanyIdentifier='old-id'
+     Title=$name;ConnectWiseCompanyID='42';ClientName=$name;ConnectWiseCompanyIdentifier=$identifier;ConnectWiseCompanyURL=$link
     }
    })}
   }
   return [pscustomobject]@{value=@()}
  }
  if($Uri -eq $expectedGraphRoot -and $Method -eq 'POST'){
+  if($Headers.Prefer -ne 'apiversion=2.1'){throw 'Missing Graph hyperlink preference'}
   $global:RegistrySyncPostedFields=$Body|ConvertFrom-Json -AsHashtable
+  $global:RegistrySyncSavedLink=$global:RegistrySyncPostedFields.fields.ConnectWiseCompanyURL
+  if($global:RegistrySyncScenario -eq 'create-no-id'){return [pscustomobject]@{}}
   return [pscustomobject]@{id='8'}
  }
  if($Uri -eq "$expectedGraphRoot/7/fields" -and $Method -eq 'PATCH'){
   $global:RegistrySyncPatchedFields=$Body|ConvertFrom-Json -AsHashtable
+  if($global:RegistrySyncPatchedFields.ContainsKey('ConnectWiseCompanyURL')){
+   if($Headers.Prefer -ne 'apiversion=2.1'){throw 'Missing Graph hyperlink preference'}
+   $global:RegistrySyncSavedLink=$global:RegistrySyncPatchedFields.ConnectWiseCompanyURL
+  }
   return [pscustomobject]@{}
+ }
+ if($Method -eq 'GET' -and $Uri -in @("$expectedGraphRoot/7/fields?`$select=ConnectWiseCompanyURL","$expectedGraphRoot/8/fields?`$select=ConnectWiseCompanyURL")){
+  if($global:RegistrySyncScenario -in @('verify-bad-create','verify-bad-update')){return [pscustomobject]@{ConnectWiseCompanyURL=[pscustomobject]@{Url='https://wrong.example/'}}}
+  return [pscustomobject]@{ConnectWiseCompanyURL=$global:RegistrySyncSavedLink}
  }
  throw "Unexpected mocked request: $Method $Uri"
 }
@@ -174,7 +210,8 @@ try{
  Set-TestSetting 'ClientRegistrySync_DryRun' 'false'
  & $runPath $null 6>$null
  Assert-Test 'explicit false permits a registry create' ($global:RegistrySyncPostedFields.fields.ConnectWiseCompanyID -eq '42')
- Assert-Test 'create writes only provisioned registry fields' ((@($global:RegistrySyncPostedFields.fields.Keys|Sort-Object) -join ',') -eq 'ClientName,ConnectWiseCompanyID,ConnectWiseCompanyIdentifier,SyncStatus,Title')
+ Assert-Test 'create writes only provisioned registry fields' ((@($global:RegistrySyncPostedFields.fields.Keys|Sort-Object) -join ',') -eq 'ClientName,ConnectWiseCompanyID,ConnectWiseCompanyIdentifier,ConnectWiseCompanyURL,SyncStatus,Title')
+ Assert-Test 'create sets and verifies the authoritative company hyperlink' ($global:RegistrySyncPostedFields.fields.ConnectWiseCompanyURL.Url -ceq $expectedUrl42 -and $global:RegistrySyncPostedFields.fields.ConnectWiseCompanyURL.Description -ceq 'Open in ConnectWise' -and @($global:RegistrySyncCalls|Where-Object {$_.Method -eq 'GET' -and $_.Uri -like '*/8/fields?*'}).Count -eq 1)
  Assert-Test 'new record remains pending review' ($global:RegistrySyncPostedFields.fields.SyncStatus -eq 'Pending Review')
  Assert-Test 'registry URL uses fixed IDs despite conflicting settings' (@($global:RegistrySyncCalls|Where-Object {$_.Uri -eq $expectedGraphRoot -and $_.Method -eq 'POST'}).Count -eq 1)
  Assert-Test 'Graph token is refreshed before a write' ($global:RegistrySyncTokenCalls -eq 2)
@@ -188,7 +225,9 @@ try{
  Reset-TestScenario 'city-pilot'
  & $runPath $null 6>$null
  $writes=@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH'))
- Assert-Test 'default pilot creates only City of Rye and leaves other existing companies unchanged' ($writes.Count -eq 1 -and $writes[0].Method -eq 'POST' -and ($writes[0].Body|ConvertFrom-Json).fields.ConnectWiseCompanyID -eq '20385' -and @($global:RegistrySyncCalls|Where-Object Uri -like '*/companies/42/typeAssociations*').Count -eq 0)
+ $cityFields=($writes[0].Body|ConvertFrom-Json).fields
+ Assert-Test 'default pilot creates only City of Rye and leaves other existing companies unchanged' ($writes.Count -eq 1 -and $writes[0].Method -eq 'POST' -and $cityFields.ConnectWiseCompanyID -eq '20385' -and @($global:RegistrySyncCalls|Where-Object Uri -like '*/companies/42/typeAssociations*').Count -eq 0)
+ Assert-Test 'City of Rye link uses its numeric RecID and constant companyName' ($cityFields.ConnectWiseCompanyURL.Url -ceq 'https://na.myconnectwise.net/v4_6_release/services/system_io/router/openrecord.rails?locale=en_US&recordType=CompanyFV&recid=20385&companyName=cloudfirst')
  foreach($scenario in @('city-inactive','city-wrong-type')){
   Reset-TestScenario $scenario
   & $runPath $null 6>$null
@@ -210,6 +249,40 @@ try{
  Reset-TestScenario 'update'
  & $runPath $null 6>$null
  Assert-Test 'update changes company name and identifier only' ((@($global:RegistrySyncPatchedFields.Keys|Sort-Object) -join ',') -eq 'ClientName,ConnectWiseCompanyIdentifier,Title')
+
+ foreach($scenario in @('link-missing','link-wrong')){
+  Reset-TestScenario $scenario
+  & $runPath $null 6>$null
+  Assert-Test "$scenario updates and verifies only the hyperlink" ((@($global:RegistrySyncPatchedFields.Keys) -join ',') -eq 'ConnectWiseCompanyURL' -and $global:RegistrySyncPatchedFields.ConnectWiseCompanyURL.Url -ceq $expectedUrl42 -and @($global:RegistrySyncCalls|Where-Object {$_.Method -eq 'GET' -and $_.Uri -like '*/7/fields?*'}).Count -eq 1)
+ }
+ Reset-TestScenario 'link-correct'
+ & $runPath $null 6>$null
+ Assert-Test 'correct hyperlink produces no unnecessary update' (@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ foreach($scenario in @('link-unexpected','verify-bad-create','verify-bad-update','create-no-id','duplicate-registry')){
+  Reset-TestScenario $scenario
+  $failed=$false
+  try{& $runPath $null 6>$null 2>$null}catch{$failed=$true}
+  Assert-Test "$scenario fails explicitly" ($failed)
+  if($scenario -eq 'link-unexpected'){Assert-Test 'unexpected hyperlink shape is not overwritten' (@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)}
+  if($scenario -in @('verify-bad-create','create-no-id')){Assert-Test "$scenario does not repeat the create" (@($global:RegistrySyncCalls|Where-Object Method -eq 'POST').Count -eq 1)}
+  if($scenario -eq 'duplicate-registry'){Assert-Test 'duplicate identity keys prevent all writes' (@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)}
+ }
+ foreach($scenario in @('invalid-zero','invalid-negative','invalid-string','invalid-missing','invalid-overflow')){
+  Reset-TestScenario $scenario
+  $failed=$false
+  try{& $runPath $null 6>$null 2>$null}catch{$failed=$true}
+  Assert-Test "$scenario rejects the company without writing" ($failed -and @($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ }
+ Reset-TestScenario 'wrong-type'
+ & $runPath $null 6>$null
+ Assert-Test 'company without the required type is not synchronized' (@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ Set-TestSetting 'ClientRegistrySync_DryRun' $null
+ Set-TestSetting 'SYNC_DRY_RUN' 'true'
+ Reset-TestScenario 'dry-link'
+ $dryOutput=@(& $runPath $null 6>&1) -join "`n"
+ Assert-Test 'legacy dry run reports hyperlink updates without writing' ($dryOutput -match 'DRYRUN update company 42 fields .*ConnectWiseCompanyURL' -and $dryOutput.Contains($expectedUrl42) -and @($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ Set-TestSetting 'SYNC_DRY_RUN' $null
+ Set-TestSetting 'ClientRegistrySync_DryRun' 'false'
 
  Reset-TestScenario 'active-variant'
  & $runPath $null 6>$null
@@ -271,6 +344,7 @@ finally{
  Remove-Variable RegistrySyncCalls -Scope Global -ErrorAction SilentlyContinue
  Remove-Variable RegistrySyncTokenCalls -Scope Global -ErrorAction SilentlyContinue
  Remove-Variable RegistrySyncConnected -Scope Global -ErrorAction SilentlyContinue
+ Remove-Variable RegistrySyncSavedLink -Scope Global -ErrorAction SilentlyContinue
  Remove-Variable RegistrySyncPostedFields -Scope Global -ErrorAction SilentlyContinue
  Remove-Variable RegistrySyncPatchedFields -Scope Global -ErrorAction SilentlyContinue
 }

@@ -50,6 +50,20 @@ function GraphToken([object]$Connection,[bool]$Diagnostics=$false,[string]$Expec
  if([string]::IsNullOrWhiteSpace([string]$token)){throw 'Certificate authentication returned no Microsoft Graph access token.'}
  return [string]$token
 }
+function Get-HyperlinkUrl([object]$Value) {
+ if($null -eq $Value -or ($Value -is [string] -and [string]::IsNullOrWhiteSpace($Value))){return $null}
+ if($Value -isnot [System.Collections.IDictionary] -and $Value -isnot [pscustomobject]){
+  throw 'ConnectWiseCompanyURL has an unexpected Graph value; expected a hyperlink object.'
+ }
+ if($Value.Url -isnot [string]){throw 'ConnectWiseCompanyURL hyperlink object has no string Url.'}
+ return $Value.Url
+}
+function Confirm-Hyperlink([string]$ItemId,[string]$ExpectedUrl,[string]$GraphRoot,[hashtable]$Headers) {
+ if([string]::IsNullOrWhiteSpace($ItemId)){throw 'Graph returned no item ID; cannot verify the ConnectWise hyperlink.'}
+ $fields=Api 'GET' "$GraphRoot/$ItemId/fields?`$select=ConnectWiseCompanyURL" $Headers
+ $actual=Get-HyperlinkUrl $fields.ConnectWiseCompanyURL
+ if($actual -cne $ExpectedUrl){throw "ConnectWise hyperlink verification failed for registry item $ItemId."}
+}
 try{
  $pilotSetting=(Get-Setting 'ClientRegistrySync_CityOfRyeOnly' $null 'true').Trim()
  if($pilotSetting -match '^(?i:true|1|yes)$'){$pilotOnly=$true}
@@ -112,13 +126,13 @@ try{
  $companies=@();$page=1
  do{
   $batch=@(Api 'GET' "$cwRoot/companies?orderBy=id asc&page=$page&pageSize=1000" $cwHeaders)
-  $companies+=@($batch|Where-Object {$null -ne $_.id});$page++
+  $companies+=@($batch);$page++
   if($page -gt 100){throw 'Company pagination exceeded 100 pages; aborting to avoid incomplete sync'}
  }while($batch.Count -eq 1000)
  $metrics.Scanned=$companies.Count
  # Read existing SharePoint records once; detect duplicate IDs before writing.
  $graphRoot="$graphBase/sites/$siteId/lists/$listId/items"
- $existing=@{};$next="$graphRoot`?`$expand=fields(`$select=Title,ConnectWiseCompanyID,ClientName,ConnectWiseCompanyIdentifier,SyncStatus)&`$top=200"
+ $existing=@{};$next="$graphRoot`?`$expand=fields(`$select=Title,ConnectWiseCompanyID,ClientName,ConnectWiseCompanyIdentifier,ConnectWiseCompanyURL,SyncStatus)&`$top=200"
  while($next){
   $result=Api 'GET' $next $graphHeaders
   foreach($item in @($result.value)){
@@ -131,7 +145,11 @@ try{
  }
  foreach($c in $companies){
   try{
-   if($null -eq $c.id){continue}
+   $idText=[string]$c.id
+   $recId=[long]0
+   if($idText -notmatch '^[0-9]+$' -or -not [long]::TryParse($idText,[ref]$recId) -or $recId -le 0){
+    throw "Invalid ConnectWise company RecID '$idText'; expected a positive integer."
+   }
    if($pilotOnly -and [string]$c.id -ne '20385'){$metrics.Skipped++;continue}
    $status=[string]$c.status.name
    if([string]::IsNullOrWhiteSpace($status)){throw "Missing company status for ID $($c.id); refusing to sync an unclassified company."}
@@ -142,7 +160,8 @@ try{
    $metrics.Eligible++
    $key=[string]$c.id;$name=[string]$c.name;$identifier=[string]$c.identifier
    if(-not $name -or -not $identifier){throw "Missing company name/identifier for ID $key"}
-   $desired=@{Title=$name;ConnectWiseCompanyID=$key;ClientName=$name;ConnectWiseCompanyIdentifier=$identifier}
+   $companyUrl="https://na.myconnectwise.net/v4_6_release/services/system_io/router/openrecord.rails?locale=en_US&recordType=CompanyFV&recid=$recId&companyName=cloudfirst"
+   $desired=@{Title=$name;ConnectWiseCompanyID=$key;ClientName=$name;ConnectWiseCompanyIdentifier=$identifier;ConnectWiseCompanyURL=@{Url=$companyUrl;Description='Open in ConnectWise'}}
    # Do not translate arbitrary ConnectWise status into the registry's lifecycle choice.
    # Existing ClientStatus is preserved for onboarding/offboarding approval.
    if($existing.ContainsKey($key)){
@@ -150,17 +169,28 @@ try{
     foreach($field in @('Title','ClientName','ConnectWiseCompanyIdentifier')){
      if([string]$item.fields.$field -cne [string]$desired[$field]){$delta[$field]=$desired[$field]}
     }
+    if((Get-HyperlinkUrl $item.fields.ConnectWiseCompanyURL) -cne $companyUrl){$delta.ConnectWiseCompanyURL=$desired.ConnectWiseCompanyURL}
     if($delta.Count -eq 0){$metrics.Unchanged++;continue}
-    if($dry){Write-Host "DRYRUN update company $key fields $($delta.Keys -join ',')";continue}
+    if($dry){
+     Write-Host "DRYRUN update company $key fields $($delta.Keys -join ',')"
+     if($delta.ContainsKey('ConnectWiseCompanyURL')){Write-Host "DRYRUN company $key ConnectWiseCompanyURL=$companyUrl"}
+     continue
+    }
     $graphHeaders.Authorization="Bearer $(GraphToken $connection)"
-    Api 'PATCH' "$graphRoot/$($item.id)/fields" $graphHeaders $delta | Out-Null
+    $writeHeaders=@{}+$graphHeaders
+    if($delta.ContainsKey('ConnectWiseCompanyURL')){$writeHeaders.Prefer='apiversion=2.1'}
+    Api 'PATCH' "$graphRoot/$($item.id)/fields" $writeHeaders $delta | Out-Null
+    if($delta.ContainsKey('ConnectWiseCompanyURL')){Confirm-Hyperlink ([string]$item.id) $companyUrl $graphRoot $graphHeaders}
     $metrics.Updated++
    }else{
-    if($dry){Write-Host "DRYRUN create company $key ($name)";continue}
+    if($dry){Write-Host "DRYRUN create company $key ($name) ConnectWiseCompanyURL=$companyUrl";continue}
     # These fields are provisioned on the Client Registry list.
     $desired.SyncStatus='Pending Review'
     $graphHeaders.Authorization="Bearer $(GraphToken $connection)"
-    Api 'POST' $graphRoot $graphHeaders @{fields=$desired} | Out-Null
+    $writeHeaders=@{}+$graphHeaders
+    $writeHeaders.Prefer='apiversion=2.1'
+    $created=Api 'POST' $graphRoot $writeHeaders @{fields=$desired}
+    Confirm-Hyperlink ([string]$created.id) $companyUrl $graphRoot $graphHeaders
     $metrics.Created++
    }
   }catch{$metrics.Errors++;Write-Error "Company $($c.id) sync failed: $($_.Exception.Message)" -ErrorAction Continue}
