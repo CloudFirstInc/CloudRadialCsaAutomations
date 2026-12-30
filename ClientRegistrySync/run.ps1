@@ -33,8 +33,20 @@ function Api([string]$Method,[string]$Url,[hashtable]$Headers,[object]$Body=$nul
   }
  }
 }
-function GraphToken([object]$Connection) {
- $token=Get-PnPAccessToken -ResourceTypeName Graph -Connection $Connection -ErrorAction Stop
+function GraphToken([object]$Connection,[bool]$Diagnostics=$false,[string]$ExpectedClientId='') {
+ if($Diagnostics){
+  $decoded=Get-PnPAccessToken -ResourceTypeName Graph -Connection $Connection -Decoded -ErrorAction Stop
+  $token=[string]$decoded.RawData
+  $audiences=@($decoded.Claims|Where-Object Type -eq 'aud'|ForEach-Object Value)
+  $roles=@($decoded.Claims|Where-Object Type -eq 'roles'|ForEach-Object Value)
+  $clientIds=@($decoded.Claims|Where-Object Type -in @('appid','azp')|ForEach-Object Value)
+  $clientMatches=if($clientIds.Count -eq 0){'unknown'}elseif($clientIds -contains $ExpectedClientId){'true'}else{'false'}
+  $audienceText=if($audiences.Count){$audiences -join ', '}else{'(none)'}
+  $roleText=if($roles.Count){$roles -join ', '}else{'(none)'}
+  Write-Host "ClientRegistrySync Graph authentication diagnostics: Audience=$audienceText; Roles=$roleText; ClientIdMatches=$clientMatches"
+ }else{
+  $token=Get-PnPAccessToken -ResourceTypeName Graph -Connection $Connection -ErrorAction Stop
+ }
  if([string]::IsNullOrWhiteSpace([string]$token)){throw 'Certificate authentication returned no Microsoft Graph access token.'}
  return [string]$token
 }
@@ -77,7 +89,8 @@ try{
  $securePassword=ConvertTo-SecureString -String $password -AsPlainText -Force
  $connection=Connect-PnPOnline -Url $siteUrl -ClientId $appId -Tenant $tenantId -CertificateBase64Encoded $certificate -CertificatePassword $securePassword -ReturnConnection -ErrorAction Stop
  if($null -eq $connection){throw 'Certificate authentication returned no SharePoint connection.'}
- $graphHeaders=@{Authorization="Bearer $(GraphToken $connection)";Accept='application/json'}
+ $authDiagnostics=(Get-Setting 'ClientRegistrySync_AuthDiagnostics' $null) -match '^(?i:true|1|yes)$'
+ $graphHeaders=@{Authorization="Bearer $(GraphToken $connection $authDiagnostics $appId)";Accept='application/json'}
  $cwRoot="$cwBase/company"
  # Retrieve the type ID by exact name. Never assume a numeric type ID.
  $types=@();$page=1

@@ -23,14 +23,17 @@ source control or commit a `local.settings.json` containing secrets.
 | `Ms365_CertBase64` | Yes | Base64-encoded PFX with private key; use a Key Vault reference. |
 | `Ms365_CertPassword` | Yes | PFX password; use a Key Vault reference. |
 | `ClientRegistrySync_DryRun` | No | Defaults to dry run. Set explicitly to `false` to permit Graph writes. Legacy alias: `SYNC_DRY_RUN`. |
+| `ClientRegistrySync_AuthDiagnostics` | No | Temporarily set to `true` to log Graph token audience, application roles, and whether the client ID matches. Defaults to off. |
 | `ClientRegistrySync_CompanyType` | No | Exact ConnectWise company type name. Defaults to `Client - Managed Support`. Legacy alias: `CW_TARGET_TYPE`. |
 | `ConnectWisePsa_ApiVersion` | No | ConnectWise REST API version used in `Accept`; defaults to `2022.1`. |
 | `ClientRegistrySync_GraphApiBaseUrl` | No | Graph API base URL; defaults to `https://graph.microsoft.com/v1.0`. |
 
 The function uses PnP.PowerShell certificate authentication to obtain Microsoft Graph
-tokens. The app registration must have the certificate's public key and Microsoft Graph
-application permission `Sites.Selected` with admin consent, plus an explicit write grant
-on the Client Management site. Existing access to another site does not grant access here.
+tokens. The app registration must have the certificate's public key and appropriate
+Microsoft Graph application access with admin consent. For least-privilege site-scoped
+access, use `Sites.Selected` plus an explicit write grant on the Client Management site.
+Alternatively, tenant-wide `Sites.ReadWrite.All` or `Sites.FullControl.All` grants access
+without a separate site grant. Access to another site alone does not grant access here.
 The Function App must load PnP.PowerShell from its root `requirements.psd1`. The former
 managed-identity settings `ClientRegistrySync_GraphResource` and
 `ClientRegistrySync_ManagedIdentityClientId` no longer control this function.
@@ -61,3 +64,6 @@ these integration fields were added.
 
 Configure Azure Monitor alerts for failed function invocations. Logs include counts and
 record IDs but never API keys or access tokens.
+For a 403 investigation, enable `ClientRegistrySync_AuthDiagnostics` and run in dry-run
+mode. The diagnostic reports claims from the token used for the initial Graph request,
+without logging the token or certificate. Remove the setting or set it to `false` after use.

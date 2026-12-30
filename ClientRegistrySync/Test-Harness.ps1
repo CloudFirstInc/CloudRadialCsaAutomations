@@ -8,7 +8,7 @@ $settingNames=@(
  'ConnectWisePsa_ApiPrivateKey','ConnectWisePsa_ApiClientId','ConnectWisePsa_ApiVersion',
  'CW_BASE_URL','CW_COMPANY_ID','CW_PUBLIC_KEY','CW_PRIVATE_KEY','CW_CLIENT_ID',
  'SharePoint_SiteId','SharePoint_ClientRegistryListId','GRAPH_SITE_ID','GRAPH_REGISTRY_LIST_ID',
- 'ClientRegistrySync_DryRun','SYNC_DRY_RUN','ClientRegistrySync_CompanyType','CW_TARGET_TYPE',
+ 'ClientRegistrySync_DryRun','SYNC_DRY_RUN','ClientRegistrySync_CompanyType','CW_TARGET_TYPE','ClientRegistrySync_AuthDiagnostics',
  'ClientRegistrySync_GraphApiBaseUrl','ClientRegistrySync_GraphResource',
  'ClientRegistrySync_ManagedIdentityClientId','IDENTITY_ENDPOINT','IDENTITY_HEADER',
  'Ms365_TenantId','Ms365_AuthAppId','Ms365_CertBase64','Ms365_CertPassword'
@@ -48,11 +48,21 @@ function Connect-PnPOnline {
  return [pscustomobject]@{Id='test-connection'}
 }
 function Get-PnPAccessToken {
- [CmdletBinding()]param($ResourceTypeName,$Connection)
+ [CmdletBinding()]param($ResourceTypeName,$Connection,[switch]$Decoded)
  if($ResourceTypeName -ne 'Graph' -or $Connection.Id -ne 'test-connection'){throw 'Incorrect Graph token connection or resource'}
  $global:RegistrySyncTokenCalls++
  if($global:RegistrySyncScenario -eq 'empty-token'){return ''}
  if($global:RegistrySyncScenario -eq 'refresh-error' -and $global:RegistrySyncTokenCalls -gt 1){throw 'Mock token renewal failure'}
+ if($Decoded){
+  $claims=@(
+   [pscustomobject]@{Type='aud';Value='https://graph.microsoft.com'},
+   [pscustomobject]@{Type='roles';Value='Sites.ReadWrite.All'},
+   [pscustomobject]@{Type='appid';Value='test-app'},
+   [pscustomobject]@{Type='unrelated';Value='do-not-log-this-claim'}
+  )
+  if($global:RegistrySyncScenario -eq 'missing-claims'){$claims=@($claims|Where-Object Type -notin @('roles','appid'))}
+  return [pscustomobject]@{RawData='mock-graph-token';Claims=$claims}
+ }
  return 'mock-graph-token'
 }
 function Invoke-RestMethod {
@@ -88,6 +98,7 @@ function Invoke-RestMethod {
   return ,@([pscustomobject]@{type=[pscustomobject]@{id=5}},[pscustomobject]@{type=[pscustomobject]@{id=10}})
  }
  if(([string]$Uri).StartsWith("$expectedGraphRoot`?")){
+  if($global:RegistrySyncScenario -eq 'graph-denied'){throw 'Mock Graph 403'}
   if($global:RegistrySyncScenario -in @('update','inactive')){
    return [pscustomobject]@{value=@([pscustomobject]@{
     id='7';fields=[pscustomobject]@{
@@ -135,6 +146,22 @@ try{
  Assert-Test 'ConnectWise API host is normalized and versioned' ($cwRequest.Uri -like 'https://cw.mock/v4_6_release/apis/3.0/company/*')
  Assert-Test 'configured ConnectWise API version is sent' ($cwRequest.Headers.Accept -like '*version=2025.1')
  Assert-Test 'certificate connection obtains a Microsoft Graph token' ($global:RegistrySyncConnected -and $global:RegistrySyncTokenCalls -eq 1 -and @($global:RegistrySyncCalls|Where-Object Uri -like 'https://graph.mock/*').Count -eq 1)
+
+ Set-TestSetting 'ClientRegistrySync_AuthDiagnostics' 'true'
+ Reset-TestScenario
+ $diagnosticOutput=@(& $runPath $null 6>&1) -join "`n"
+ Assert-Test 'opt-in diagnostic reports safe Graph token claims' ($diagnosticOutput -match 'Audience=https://graph\.microsoft\.com; Roles=Sites\.ReadWrite\.All; ClientIdMatches=true')
+ Assert-Test 'diagnostic excludes tokens, secrets, and unrelated claims' ($diagnosticOutput -notmatch 'mock-graph-token|test-certificate|test-password|do-not-log-this-claim')
+ Assert-Test 'diagnostic uses the decoded token for the Graph request' ($global:RegistrySyncTokenCalls -eq 1 -and @($global:RegistrySyncCalls|Where-Object Uri -like 'https://graph.mock/*').Count -eq 1)
+ Reset-TestScenario 'missing-claims'
+ $diagnosticOutput=@(& $runPath $null 6>&1) -join "`n"
+ Assert-Test 'diagnostic surfaces missing role and client ID claims' ($diagnosticOutput -match 'Roles=\(none\); ClientIdMatches=unknown')
+ Reset-TestScenario 'graph-denied'
+ $messages=[Collections.Generic.List[string]]::new()
+ $failed=$false
+ try{& $runPath $null 6>&1 2>$null|ForEach-Object {$messages.Add([string]$_)}}catch{$failed=$true}
+ Assert-Test 'diagnostic is logged before a Graph failure' ($failed -and ($messages -join "`n") -match 'Roles=Sites\.ReadWrite\.All; ClientIdMatches=true')
+ Set-TestSetting 'ClientRegistrySync_AuthDiagnostics' $null
 
  Reset-TestScenario
  Set-TestSetting 'ClientRegistrySync_DryRun' 'false'
