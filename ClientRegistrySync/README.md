@@ -23,6 +23,7 @@ source control or commit a `local.settings.json` containing secrets.
 | `Ms365_CertBase64` | Yes | Base64-encoded PFX with private key; use a Key Vault reference. |
 | `Ms365_CertPassword` | Yes | PFX password; use a Key Vault reference. |
 | `ClientRegistrySync_DryRun` | No | Defaults to dry run. Set explicitly to `false` to permit Graph writes. Legacy alias: `SYNC_DRY_RUN`. |
+| `ClientRegistrySync_CityOfRyeOnly` | No | Temporary pilot limit; defaults to `true`, restricting sync to ConnectWise company ID `20385` (City of Rye). Set explicitly to `false` only when ready to sync all eligible companies. |
 | `ClientRegistrySync_AuthDiagnostics` | No | Temporarily set to `true` to log Graph token audience, application roles, and whether the client ID matches. Defaults to off. |
 | `ClientRegistrySync_CompanyType` | No | Exact ConnectWise company type name. Defaults to `Client - Managed Support`. Legacy alias: `CW_TARGET_TYPE`. |
 | `ConnectWisePsa_ApiVersion` | No | ConnectWise REST API version used in `Accept`; defaults to `2022.1`. |
@@ -46,6 +47,8 @@ The Client Management site ID and Client Registry list ID are hard-coded in `run
 
 - Resolves the company type by exact name, then reconciles all ConnectWise companies and
   confirms membership through each company's type-association endpoint.
+- While the default pilot limit is enabled, only City of Rye (company ID `20385`) can be
+  created or updated. Other companies, including City of Rye - Police Department, are skipped.
 - Syncs only companies whose ConnectWise status name is `Active` (case-insensitive).
   Companies with other statuses are skipped; a missing status fails the invocation.
 - Existing SharePoint records for companies that are no longer active remain unchanged.
@@ -56,6 +59,13 @@ The Client Management site ID and Client Registry list ID are hard-coded in `run
 - Dry-run is the safe default. Only an explicit false setting enables create/update calls.
 - A full company scan runs every 30 minutes. Confirm the ConnectWise company type and
   association response shape in the target tenant before enabling writes.
+
+Deploy the pilot limit with `ClientRegistrySync_DryRun=true` first and verify the dry-run
+output identifies only company `20385`. To perform the pilot, set
+`ClientRegistrySync_DryRun=false`; the timer can then create or update that company.
+To expand the sync later, explicitly set `ClientRegistrySync_CityOfRyeOnly=false` and
+use a dry run before permitting writes. The active-status and company-type checks remain
+in effect in both modes.
 
 The Client Registry list must contain `ConnectWiseCompanyID`, `ClientName`,
 `ConnectWiseCompanyIdentifier`, and `SyncStatus` fields. The parent deployment script

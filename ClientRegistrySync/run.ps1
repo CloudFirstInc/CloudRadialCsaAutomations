@@ -51,6 +51,12 @@ function GraphToken([object]$Connection,[bool]$Diagnostics=$false,[string]$Expec
  return [string]$token
 }
 try{
+ $pilotSetting=(Get-Setting 'ClientRegistrySync_CityOfRyeOnly' $null 'true').Trim()
+ if($pilotSetting -match '^(?i:true|1|yes)$'){$pilotOnly=$true}
+ elseif($pilotSetting -match '^(?i:false|0|no)$'){$pilotOnly=$false}
+ else{throw 'ClientRegistrySync_CityOfRyeOnly must be true or false.'}
+ if($pilotOnly){Write-Host 'ClientRegistrySync pilot limit: company 20385 only.'}
+ else{Write-Host 'ClientRegistrySync pilot limit disabled: all eligible companies may sync.'}
  $cwBase=(Require 'ConnectWisePsa_ApiBaseUrl' 'CW_BASE_URL').TrimEnd('/')
  $cwUri=$null
  if(-not [Uri]::TryCreate($cwBase,[UriKind]::Absolute,[ref]$cwUri) -or $cwUri.Scheme -ne 'https' -or
@@ -126,6 +132,7 @@ try{
  foreach($c in $companies){
   try{
    if($null -eq $c.id){continue}
+   if($pilotOnly -and [string]$c.id -ne '20385'){$metrics.Skipped++;continue}
    $status=[string]$c.status.name
    if([string]::IsNullOrWhiteSpace($status)){throw "Missing company status for ID $($c.id); refusing to sync an unclassified company."}
    if($status.Trim() -ine 'Active'){$metrics.Skipped++;continue}

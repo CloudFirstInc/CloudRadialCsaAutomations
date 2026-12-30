@@ -8,7 +8,7 @@ $settingNames=@(
  'ConnectWisePsa_ApiPrivateKey','ConnectWisePsa_ApiClientId','ConnectWisePsa_ApiVersion',
  'CW_BASE_URL','CW_COMPANY_ID','CW_PUBLIC_KEY','CW_PRIVATE_KEY','CW_CLIENT_ID',
  'SharePoint_SiteId','SharePoint_ClientRegistryListId','GRAPH_SITE_ID','GRAPH_REGISTRY_LIST_ID',
- 'ClientRegistrySync_DryRun','SYNC_DRY_RUN','ClientRegistrySync_CompanyType','CW_TARGET_TYPE','ClientRegistrySync_AuthDiagnostics',
+ 'ClientRegistrySync_DryRun','SYNC_DRY_RUN','ClientRegistrySync_CompanyType','CW_TARGET_TYPE','ClientRegistrySync_AuthDiagnostics','ClientRegistrySync_CityOfRyeOnly',
  'ClientRegistrySync_GraphApiBaseUrl','ClientRegistrySync_GraphResource',
  'ClientRegistrySync_ManagedIdentityClientId','IDENTITY_ENDPOINT','IDENTITY_HEADER',
  'Ms365_TenantId','Ms365_AuthAppId','Ms365_CertBase64','Ms365_CertPassword'
@@ -81,6 +81,11 @@ function Invoke-RestMethod {
    return ,@(1..1000|ForEach-Object {[pscustomobject]@{id=$_+100;status=[pscustomobject]@{name='Inactive'}}})
   }
   if($Uri -match '[?&]page=1&' -or $global:RegistrySyncScenario -eq 'pagination'){
+   if($global:RegistrySyncScenario -in @('city-pilot','city-inactive','city-wrong-type')){
+    $cityStatus=if($global:RegistrySyncScenario -eq 'city-inactive'){'Inactive'}else{'Active'}
+    return ,@([pscustomobject]@{id=42;name='Example Client';identifier='example';status=[pscustomobject]@{name='Active'}},
+     [pscustomobject]@{id=20385;name='City Of Rye';identifier='rye';status=[pscustomobject]@{name=$cityStatus}})
+   }
    $status=switch($global:RegistrySyncScenario){
     'inactive' {'Inactive'}
     'not-approved' {'Not Approved'}
@@ -94,12 +99,13 @@ function Invoke-RestMethod {
   }
   return ,@()
  }
- if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/42/typeAssociations'){
+ if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/(42|20385)/typeAssociations'){
+  if($global:RegistrySyncScenario -eq 'city-wrong-type'){return ,@([pscustomobject]@{type=[pscustomobject]@{id=5}})}
   return ,@([pscustomobject]@{type=[pscustomobject]@{id=5}},[pscustomobject]@{type=[pscustomobject]@{id=10}})
  }
  if(([string]$Uri).StartsWith("$expectedGraphRoot`?")){
   if($global:RegistrySyncScenario -eq 'graph-denied'){throw 'Mock Graph 403'}
-  if($global:RegistrySyncScenario -in @('update','inactive')){
+  if($global:RegistrySyncScenario -in @('update','inactive','city-pilot')){
    return [pscustomobject]@{value=@([pscustomobject]@{
     id='7';fields=[pscustomobject]@{
      Title='Old Name';ConnectWiseCompanyID='42';ClientName='Old Name';ConnectWiseCompanyIdentifier='old-id'
@@ -132,6 +138,7 @@ try{
  Set-TestSetting 'GRAPH_SITE_ID' 'wrong-legacy-site'
  Set-TestSetting 'GRAPH_REGISTRY_LIST_ID' 'wrong-legacy-list'
  Set-TestSetting 'ClientRegistrySync_DryRun' 'true'
+ Set-TestSetting 'ClientRegistrySync_CityOfRyeOnly' 'false'
  Set-TestSetting 'ClientRegistrySync_CompanyType' 'Client - Managed Support'
  Set-TestSetting 'ClientRegistrySync_GraphApiBaseUrl' 'https://graph.mock/v1.0'
  Set-TestSetting 'Ms365_TenantId' 'test-tenant'
@@ -171,6 +178,28 @@ try{
  Assert-Test 'new record remains pending review' ($global:RegistrySyncPostedFields.fields.SyncStatus -eq 'Pending Review')
  Assert-Test 'registry URL uses fixed IDs despite conflicting settings' (@($global:RegistrySyncCalls|Where-Object {$_.Uri -eq $expectedGraphRoot -and $_.Method -eq 'POST'}).Count -eq 1)
  Assert-Test 'Graph token is refreshed before a write' ($global:RegistrySyncTokenCalls -eq 2)
+
+ Set-TestSetting 'ClientRegistrySync_CityOfRyeOnly' $null
+ Set-TestSetting 'ClientRegistrySync_DryRun' 'true'
+ Reset-TestScenario 'city-pilot'
+ $pilotOutput=@(& $runPath $null 6>&1) -join "`n"
+ Assert-Test 'pilot dry run previews only City of Rye without writes' ($pilotOutput -match 'DRYRUN create company 20385' -and $pilotOutput -notmatch 'DRYRUN (create|update) company 42' -and @($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ Set-TestSetting 'ClientRegistrySync_DryRun' 'false'
+ Reset-TestScenario 'city-pilot'
+ & $runPath $null 6>$null
+ $writes=@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH'))
+ Assert-Test 'default pilot creates only City of Rye and leaves other existing companies unchanged' ($writes.Count -eq 1 -and $writes[0].Method -eq 'POST' -and ($writes[0].Body|ConvertFrom-Json).fields.ConnectWiseCompanyID -eq '20385' -and @($global:RegistrySyncCalls|Where-Object Uri -like '*/companies/42/typeAssociations*').Count -eq 0)
+ foreach($scenario in @('city-inactive','city-wrong-type')){
+  Reset-TestScenario $scenario
+  & $runPath $null 6>$null
+  Assert-Test "$scenario still fails the eligibility checks" (@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ }
+ Set-TestSetting 'ClientRegistrySync_CityOfRyeOnly' 'invalid'
+ Reset-TestScenario 'city-pilot'
+ $failed=$false
+ try{& $runPath $null 6>$null 2>$null}catch{$failed=$true}
+ Assert-Test 'invalid pilot setting fails without making API calls' ($failed -and $global:RegistrySyncCalls.Count -eq 0)
+ Set-TestSetting 'ClientRegistrySync_CityOfRyeOnly' 'false'
 
  Reset-TestScenario 'pagination'
  & $runPath $null 6>$null
