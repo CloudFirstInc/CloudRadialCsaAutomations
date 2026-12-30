@@ -36,18 +36,35 @@ function Invoke-RestMethod {
   return [pscustomobject]@{access_token='mock-token'}
  }
  if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/types'){
-  if($Uri -match 'page=1'){return @([pscustomobject]@{id=10;name='Client - Managed Support'})}
-  return @()
+  if($global:RegistrySyncScenario -eq 'pagination'){
+   if($Uri -match '[?&]page=1&'){return ,@(1..1000|ForEach-Object {[pscustomobject]@{id=$_+100;name="Other $_"}})}
+   return ,@([pscustomobject]@{id=10;name='Client - Managed Support'})
+  }
+  return ,@([pscustomobject]@{id=5;name='Other'},[pscustomobject]@{id=10;name='Client - Managed Support'})
  }
  if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies\?'){
-  if($Uri -match 'page=1'){return @([pscustomobject]@{id=42;name='Example Client';identifier='example';status=[pscustomobject]@{name='Active'}})}
-  return @()
+  if($global:RegistrySyncScenario -eq 'pagination' -and $Uri -match '[?&]page=1&'){
+   return ,@(1..1000|ForEach-Object {[pscustomobject]@{id=$_+100;status=[pscustomobject]@{name='Inactive'}}})
+  }
+  if($Uri -match '[?&]page=1&' -or $global:RegistrySyncScenario -eq 'pagination'){
+   $status=switch($global:RegistrySyncScenario){
+    'inactive' {'Inactive'}
+    'not-approved' {'Not Approved'}
+    'missing-status' {$null}
+    'blank-status' {'  '}
+    'active-variant' {' active '}
+    default {'Active'}
+   }
+   return ,@([pscustomobject]@{id=42;name='Example Client';identifier='example';status=[pscustomobject]@{name=$status}},
+    [pscustomobject]@{id=43;name='Inactive Client';identifier='inactive';status=[pscustomobject]@{name='Inactive'}})
+  }
+  return ,@()
  }
  if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/42/typeAssociations'){
-  return @([pscustomobject]@{type=[pscustomobject]@{id=10}})
+  return ,@([pscustomobject]@{type=[pscustomobject]@{id=5}},[pscustomobject]@{type=[pscustomobject]@{id=10}})
  }
  if(([string]$Uri).StartsWith("$expectedGraphRoot`?")){
-  if($global:RegistrySyncScenario -eq 'update'){
+  if($global:RegistrySyncScenario -in @('update','inactive')){
    return [pscustomobject]@{value=@([pscustomobject]@{
     id='7';fields=[pscustomobject]@{
      Title='Old Name';ConnectWiseCompanyID='42';ClientName='Old Name';ConnectWiseCompanyIdentifier='old-id'
@@ -101,9 +118,31 @@ try{
  Assert-Test 'new record remains pending review' ($global:RegistrySyncPostedFields.fields.SyncStatus -eq 'Pending Review')
  Assert-Test 'registry URL uses fixed IDs despite conflicting settings' (@($global:RegistrySyncCalls|Where-Object {$_.Uri -eq $expectedGraphRoot -and $_.Method -eq 'POST'}).Count -eq 1)
 
+ Reset-TestScenario 'pagination'
+ & $runPath $null 6>$null
+ Assert-Test 'full company type pages advance to the next page' (@($global:RegistrySyncCalls|Where-Object {$_.Uri -like '*companies/types?*page=2&*'}).Count -eq 1)
+ Assert-Test 'full company pages advance to the next page' (@($global:RegistrySyncCalls|Where-Object {$_.Uri -match '/companies\?.*[&]page=2&'}).Count -eq 1)
+ Assert-Test 'company and association arrays are enumerated' (@($global:RegistrySyncCalls|Where-Object {$_.Method -eq 'POST' -and $_.Uri -eq $expectedGraphRoot}).Count -eq 1)
+
  Reset-TestScenario 'update'
  & $runPath $null 6>$null
  Assert-Test 'update changes company name and identifier only' ((@($global:RegistrySyncPatchedFields.Keys|Sort-Object) -join ',') -eq 'ClientName,ConnectWiseCompanyIdentifier,Title')
+
+ Reset-TestScenario 'active-variant'
+ & $runPath $null 6>$null
+ Assert-Test 'active status ignores case and surrounding whitespace' (@($global:RegistrySyncCalls|Where-Object { $_.Method -eq 'POST' -and $_.Uri -eq $expectedGraphRoot }).Count -eq 1)
+
+ foreach($scenario in @('inactive','not-approved')){
+  Reset-TestScenario $scenario
+  & $runPath $null 6>$null
+  Assert-Test "$scenario company is not synchronized" (@($global:RegistrySyncCalls|Where-Object { $_.Method -in @('POST','PATCH') -or $_.Uri -like '*typeAssociations*' }).Count -eq 0)
+ }
+ foreach($scenario in @('missing-status','blank-status')){
+  Reset-TestScenario $scenario
+  $failed=$false
+  try{& $runPath $null 6>$null 2>$null}catch{$failed=$true}
+  Assert-Test "$scenario fails without synchronizing the company" ($failed -and @($global:RegistrySyncCalls|Where-Object { $_.Method -in @('POST','PATCH') -or $_.Uri -like '*typeAssociations*' }).Count -eq 0)
+ }
 
  foreach($name in @('ConnectWisePsa_ApiBaseUrl','ConnectWisePsa_ApiCompanyId','ConnectWisePsa_ApiPublicKey','ConnectWisePsa_ApiPrivateKey','ConnectWisePsa_ApiClientId','ConnectWisePsa_ApiVersion','SharePoint_SiteId','SharePoint_ClientRegistryListId','ClientRegistrySync_DryRun','ClientRegistrySync_CompanyType','ClientRegistrySync_GraphApiBaseUrl')){
   Set-TestSetting $name $null

@@ -38,6 +38,9 @@ The Client Management site ID and Client Registry list ID are hard-coded in `run
 
 - Resolves the company type by exact name, then reconciles all ConnectWise companies and
   confirms membership through each company's type-association endpoint.
+- Syncs only companies whose ConnectWise status name is `Active` (case-insensitive).
+  Companies with other statuses are skipped; a missing status fails the invocation.
+- Existing SharePoint records for companies that are no longer active remain unchanged.
 - Uses the numeric ConnectWise company ID as the SharePoint `ConnectWiseCompanyID` key.
 - Creates records with `SyncStatus=Pending Review`; updates only the company name and
   identifier. It does not overwrite `ClientStatus` or other approval-controlled fields.

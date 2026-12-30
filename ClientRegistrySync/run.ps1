@@ -22,7 +22,10 @@ function Api([string]$Method,[string]$Url,[hashtable]$Headers,[object]$Body=$nul
  $params=@{Method=$Method;Uri=$Url;Headers=$Headers;ErrorAction='Stop';TimeoutSec=90}
  if($null -ne $Body){$params.ContentType='application/json';$params.Body=($Body|ConvertTo-Json -Depth 15 -Compress)}
  for($attempt=0;$attempt -lt 5;$attempt++){
-  try{return Invoke-RestMethod @params}
+  try{
+   $response=Invoke-RestMethod @params
+   return $response
+  }
   catch{
    $status=0;try{$status=[int]$_.Exception.Response.StatusCode}catch{}
    if(($status -notin @(408,429,500,502,503,504)) -or $attempt -eq 4){throw}
@@ -105,13 +108,15 @@ try{
  foreach($c in $companies){
   try{
    if($null -eq $c.id){continue}
+   $status=[string]$c.status.name
+   if([string]::IsNullOrWhiteSpace($status)){throw "Missing company status for ID $($c.id); refusing to sync an unclassified company."}
+   if($status.Trim() -ine 'Active'){$metrics.Skipped++;continue}
    # Confirm type membership using the per-company association endpoint.
    $associations=@(Api 'GET' "$cwRoot/companies/$($c.id)/typeAssociations?page=1&pageSize=1000" $cwHeaders)
    if(@($associations | Where-Object { ($null -ne $_.type -and $_.type.id -eq $typeId) -or ($null -ne $_.companyType -and $_.companyType.id -eq $typeId) -or ($null -ne $_.typeId -and $_.typeId -eq $typeId) }).Count -eq 0){$metrics.Skipped++;continue}
    $metrics.Eligible++
    $key=[string]$c.id;$name=[string]$c.name;$identifier=[string]$c.identifier
    if(-not $name -or -not $identifier){throw "Missing company name/identifier for ID $key"}
-   $status=if($c.status.name){[string]$c.status.name}else{'Unknown'}
    $desired=@{Title=$name;ConnectWiseCompanyID=$key;ClientName=$name;ConnectWiseCompanyIdentifier=$identifier}
    # Do not translate arbitrary ConnectWise status into the registry's lifecycle choice.
    # Existing ClientStatus is preserved for onboarding/offboarding approval.
