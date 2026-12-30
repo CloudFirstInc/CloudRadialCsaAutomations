@@ -1,0 +1,102 @@
+param($Timer)
+$ErrorActionPreference='Stop'
+$started=[DateTime]::UtcNow
+$dry=($env:SYNC_DRY_RUN -ne 'false')
+$metrics=[ordered]@{Scanned=0;Eligible=0;Created=0;Updated=0;Unchanged=0;Skipped=0;Errors=0;DryRun=$dry}
+function Require([string]$name){$v=[Environment]::GetEnvironmentVariable($name);if([string]::IsNullOrWhiteSpace($v)){throw "Missing setting $name"};return $v}
+function Api([string]$Method,[string]$Url,[hashtable]$Headers,[object]$Body=$null){
+ $params=@{Method=$Method;Uri=$Url;Headers=$Headers;ErrorAction='Stop';TimeoutSec=90}
+ if($null -ne $Body){$params.ContentType='application/json';$params.Body=($Body|ConvertTo-Json -Depth 15 -Compress)}
+ for($attempt=0;$attempt -lt 5;$attempt++){
+  try{return Invoke-RestMethod @params}
+  catch{
+   $status=0;try{$status=[int]$_.Exception.Response.StatusCode}catch{}
+   if(($status -notin @(429,500,502,503,504)) -or $attempt -eq 4){throw}
+   Start-Sleep -Seconds ([Math]::Min(30,[Math]::Pow(2,$attempt+1)))
+  }
+ }
+}
+function GraphToken {
+ $endpoint=Require 'IDENTITY_ENDPOINT';$header=Require 'IDENTITY_HEADER'
+ $uri="$endpoint" + $(if($endpoint.Contains('?')){'&'}else{'?'}) + 'resource=https%3A%2F%2Fgraph.microsoft.com%2F&api-version=2019-08-01'
+ $result=Invoke-RestMethod -Method Get -Uri $uri -Headers @{'X-IDENTITY-HEADER'=$header} -TimeoutSec 30
+ return $result.access_token
+}
+try{
+ $cwBase=(Require 'CW_BASE_URL').TrimEnd('/')
+ if($cwBase -notmatch '^https://'){throw 'CW_BASE_URL must be HTTPS'}
+ $company=Require 'CW_COMPANY_ID';$pub=Require 'CW_PUBLIC_KEY';$priv=Require 'CW_PRIVATE_KEY';$client=Require 'CW_CLIENT_ID'
+ $siteId=Require 'GRAPH_SITE_ID';$listId=Require 'GRAPH_REGISTRY_LIST_ID'
+ $typeName=if($env:CW_TARGET_TYPE){$env:CW_TARGET_TYPE}else{'Client - Managed Support'}
+ $basic=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($company)+$($pub):$priv"))
+ $cwHeaders=@{Authorization="Basic $basic";clientId=$client;Accept='application/json'}
+ $graphHeaders=@{Authorization="Bearer $(GraphToken)";Accept='application/json'}
+ $cwRoot="$cwBase/v4_6_release/apis/3.0/company"
+ # Retrieve the type ID by exact name. Never assume a numeric type ID.
+ $types=@();$page=1
+ do{
+  $batch=@(Api 'GET' "$cwRoot/companies/types?page=$page&pageSize=1000" $cwHeaders)
+  $types+=@($batch|Where-Object { $null -ne $_.id });$page++
+ }while($batch.Count -eq 1000 -and $page -le 100)
+ $matches=@($types|Where-Object {$_.name -eq $typeName})
+ if($matches.Count -ne 1){throw "Expected one company type named '$typeName', found $($matches.Count)."}
+ $typeId=[int]$matches[0].id
+ # Full reconciliation: avoids missing companies when modified-time filters vary by PSA version.
+ $companies=@();$page=1
+ do{
+  $batch=@(Api 'GET' "$cwRoot/companies?page=$page&pageSize=1000" $cwHeaders)
+  $companies+=@($batch|Where-Object {$null -ne $_.id});$page++
+  if($page -gt 100){throw 'Company pagination exceeded 100 pages; aborting to avoid incomplete sync'}
+ }while($batch.Count -eq 1000)
+ $metrics.Scanned=$companies.Count
+ # Read existing SharePoint records once; detect duplicate IDs before writing.
+ $graphRoot="https://graph.microsoft.com/v1.0/sites/$siteId/lists/$listId/items"
+ $existing=@{};$next="$graphRoot`?`$expand=fields(`$select=Title,ConnectWiseCompanyID,ClientName,ConnectWiseCompanyIdentifier,ClientStatus,SyncStatus)&`$top=200"
+ while($next){
+  $result=Api 'GET' $next $graphHeaders
+  foreach($item in @($result.value)){
+   $key=[string]$item.fields.ConnectWiseCompanyID
+   if(-not $key){continue}
+   if($existing.ContainsKey($key)){throw "Duplicate registry key '$key'. Resolve manually before syncing."}
+   $existing[$key]=$item
+  }
+  $next=$result.'@odata.nextLink'
+ }
+ foreach($c in $companies){
+  try{
+   if($null -eq $c.id){continue}
+   # Confirm type membership using the per-company association endpoint.
+   $associations=@(Api 'GET' "$cwRoot/companies/$($c.id)/typeAssociations?page=1&pageSize=1000" $cwHeaders)
+   if(@($associations | Where-Object { ($null -ne $_.type -and $_.type.id -eq $typeId) -or ($null -ne $_.companyType -and $_.companyType.id -eq $typeId) -or ($null -ne $_.typeId -and $_.typeId -eq $typeId) }).Count -eq 0){$metrics.Skipped++;continue}
+   $metrics.Eligible++
+   $key=[string]$c.id;$name=[string]$c.name;$identifier=[string]$c.identifier
+   if(-not $name -or -not $identifier){throw "Missing company name/identifier for ID $key"}
+   $status=if($c.status.name){[string]$c.status.name}else{'Unknown'}
+   $desired=@{Title=$name;ConnectWiseCompanyID=$key;ClientName=$name;ConnectWiseCompanyIdentifier=$identifier}
+   # Do not translate arbitrary ConnectWise status into the registry's lifecycle choice.
+   # Existing ClientStatus is preserved for onboarding/offboarding approval.
+   if($existing.ContainsKey($key)){
+    $item=$existing[$key];$delta=@{}
+    foreach($field in @('Title','ClientName','ConnectWiseCompanyIdentifier')){
+     if([string]$item.fields.$field -cne [string]$desired[$field]){$delta[$field]=$desired[$field]}
+    }
+    if($delta.Count -eq 0){$metrics.Unchanged++;continue}
+    if($dry){Write-Host "DRYRUN update company $key fields $($delta.Keys -join ',')";continue}
+    $graphHeaders.Authorization="Bearer $(GraphToken)"
+    Api 'PATCH' "$graphRoot/$($item.id)/fields" $graphHeaders $delta | Out-Null
+    $metrics.Updated++
+   }else{
+    if($dry){Write-Host "DRYRUN create company $key ($name)";continue}
+    $desired.SyncStatus='Pending Review'
+    $graphHeaders.Authorization="Bearer $(GraphToken)"
+    Api 'POST' $graphRoot $graphHeaders @{fields=$desired} | Out-Null
+    $metrics.Created++
+   }
+  }catch{$metrics.Errors++;Write-Error "Company $($c.id) sync failed: $($_.Exception.Message)" -ErrorAction Continue}
+ }
+ if($metrics.Errors -gt 0){throw "$($metrics.Errors) company synchronization failures"}
+ Write-Host ("ClientRegistrySync completed: " + ($metrics|ConvertTo-Json -Compress))
+}catch{
+ Write-Error "ClientRegistrySync failed: $($_.Exception.Message)" -ErrorAction Continue
+ throw
+}
