@@ -18,17 +18,22 @@ source control or commit a `local.settings.json` containing secrets.
 | `ConnectWisePsa_ApiPublicKey` | Yes | ConnectWise public key; store as a Key Vault reference. Legacy alias: `CW_PUBLIC_KEY`. |
 | `ConnectWisePsa_ApiPrivateKey` | Yes | ConnectWise private key; store as a Key Vault reference. Legacy alias: `CW_PRIVATE_KEY`. |
 | `ConnectWisePsa_ApiClientId` | Yes | ConnectWise API client ID. Legacy alias: `CW_CLIENT_ID`. |
+| `Ms365_TenantId` | Yes | Microsoft Entra tenant ID. |
+| `Ms365_AuthAppId` | Yes | Application (client) ID for certificate authentication. |
+| `Ms365_CertBase64` | Yes | Base64-encoded PFX with private key; use a Key Vault reference. |
+| `Ms365_CertPassword` | Yes | PFX password; use a Key Vault reference. |
 | `ClientRegistrySync_DryRun` | No | Defaults to dry run. Set explicitly to `false` to permit Graph writes. Legacy alias: `SYNC_DRY_RUN`. |
 | `ClientRegistrySync_CompanyType` | No | Exact ConnectWise company type name. Defaults to `Client - Managed Support`. Legacy alias: `CW_TARGET_TYPE`. |
 | `ConnectWisePsa_ApiVersion` | No | ConnectWise REST API version used in `Accept`; defaults to `2022.1`. |
 | `ClientRegistrySync_GraphApiBaseUrl` | No | Graph API base URL; defaults to `https://graph.microsoft.com/v1.0`. |
-| `ClientRegistrySync_GraphResource` | No | Managed-identity token resource; defaults to `https://graph.microsoft.com/`. |
-| `ClientRegistrySync_ManagedIdentityClientId` | No | Client ID for a user-assigned managed identity. Leave unset for the system-assigned identity. |
 
-The function requires `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, supplied by the Azure
-managed-identity runtime. Enable the Function App's managed identity and grant it
-Microsoft Graph application permission `Sites.Selected`, then explicitly grant write
-access on the target site.
+The function uses PnP.PowerShell certificate authentication to obtain Microsoft Graph
+tokens. The app registration must have the certificate's public key and Microsoft Graph
+application permission `Sites.Selected` with admin consent, plus an explicit write grant
+on the Client Management site. Existing access to another site does not grant access here.
+The Function App must load PnP.PowerShell from its root `requirements.psd1`. The former
+managed-identity settings `ClientRegistrySync_GraphResource` and
+`ClientRegistrySync_ManagedIdentityClientId` no longer control this function.
 
 The Client Management site ID and Client Registry list ID are hard-coded in `run.ps1`.
 `SharePoint_SiteId`, `SharePoint_ClientRegistryListId`, `GRAPH_SITE_ID`, and

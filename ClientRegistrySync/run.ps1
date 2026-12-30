@@ -33,15 +33,10 @@ function Api([string]$Method,[string]$Url,[hashtable]$Headers,[object]$Body=$nul
   }
  }
 }
-function GraphToken {
- $endpoint=Require 'IDENTITY_ENDPOINT';$header=Require 'IDENTITY_HEADER'
- $resource=Get-Setting 'ClientRegistrySync_GraphResource' $null 'https://graph.microsoft.com/'
- $uri="$endpoint" + $(if($endpoint.Contains('?')){'&'}else{'?'}) + 'resource=' + [Uri]::EscapeDataString($resource) + '&api-version=2019-08-01'
- $managedIdentityClientId=Get-Setting 'ClientRegistrySync_ManagedIdentityClientId' $null
- if($managedIdentityClientId){$uri+='&client_id='+[Uri]::EscapeDataString($managedIdentityClientId)}
- $result=Invoke-RestMethod -Method Get -Uri $uri -Headers @{'X-IDENTITY-HEADER'=$header} -TimeoutSec 30
- if([string]::IsNullOrWhiteSpace([string]$result.access_token)){throw 'Managed identity endpoint returned no access token.'}
- return [string]$result.access_token
+function GraphToken([object]$Connection) {
+ $token=Get-PnPAccessToken -ResourceTypeName Graph -Connection $Connection -ErrorAction Stop
+ if([string]::IsNullOrWhiteSpace([string]$token)){throw 'Certificate authentication returned no Microsoft Graph access token.'}
+ return [string]$token
 }
 try{
  $cwBase=(Require 'ConnectWisePsa_ApiBaseUrl' 'CW_BASE_URL').TrimEnd('/')
@@ -69,10 +64,20 @@ try{
  }
  $siteId='palaisparc.sharepoint.com,09ea010c-b09f-43bc-9e3d-c639dbb567ff,d0fcfb5e-2b02-4669-b6a9-a48d70096441'
  $listId='aa1a4f9e-0b4d-425a-9b38-bbde809b2a0a'
+ $siteUrl='https://palaisparc.sharepoint.com/sites/ClientManagement'
  $typeName=(Get-Setting 'ClientRegistrySync_CompanyType' 'CW_TARGET_TYPE' 'Client - Managed Support').Trim()
  $basic=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($company)+$($pub):$priv"))
  $cwHeaders=@{Authorization="Basic $basic";clientId=$client;Accept="application/vnd.connectwise.com+json; version=$apiVersion"}
- $graphHeaders=@{Authorization="Bearer $(GraphToken)";Accept='application/json'}
+ $tenantId=Require 'Ms365_TenantId'
+ $appId=Require 'Ms365_AuthAppId'
+ $certificate=Require 'Ms365_CertBase64'
+ $password=Get-Setting 'Ms365_CertPassword' $null
+ if([string]::IsNullOrWhiteSpace($password)){throw 'Missing setting Ms365_CertPassword'}
+ Import-Module PnP.PowerShell -ErrorAction Stop
+ $securePassword=ConvertTo-SecureString -String $password -AsPlainText -Force
+ $connection=Connect-PnPOnline -Url $siteUrl -ClientId $appId -Tenant $tenantId -CertificateBase64Encoded $certificate -CertificatePassword $securePassword -ReturnConnection -ErrorAction Stop
+ if($null -eq $connection){throw 'Certificate authentication returned no SharePoint connection.'}
+ $graphHeaders=@{Authorization="Bearer $(GraphToken $connection)";Accept='application/json'}
  $cwRoot="$cwBase/company"
  # Retrieve the type ID by exact name. Never assume a numeric type ID.
  $types=@();$page=1
@@ -127,14 +132,14 @@ try{
     }
     if($delta.Count -eq 0){$metrics.Unchanged++;continue}
     if($dry){Write-Host "DRYRUN update company $key fields $($delta.Keys -join ',')";continue}
-    $graphHeaders.Authorization="Bearer $(GraphToken)"
+    $graphHeaders.Authorization="Bearer $(GraphToken $connection)"
     Api 'PATCH' "$graphRoot/$($item.id)/fields" $graphHeaders $delta | Out-Null
     $metrics.Updated++
    }else{
     if($dry){Write-Host "DRYRUN create company $key ($name)";continue}
     # These fields are provisioned on the Client Registry list.
     $desired.SyncStatus='Pending Review'
-    $graphHeaders.Authorization="Bearer $(GraphToken)"
+    $graphHeaders.Authorization="Bearer $(GraphToken $connection)"
     Api 'POST' $graphRoot $graphHeaders @{fields=$desired} | Out-Null
     $metrics.Created++
    }

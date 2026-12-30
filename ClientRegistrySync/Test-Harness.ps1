@@ -10,7 +10,8 @@ $settingNames=@(
  'SharePoint_SiteId','SharePoint_ClientRegistryListId','GRAPH_SITE_ID','GRAPH_REGISTRY_LIST_ID',
  'ClientRegistrySync_DryRun','SYNC_DRY_RUN','ClientRegistrySync_CompanyType','CW_TARGET_TYPE',
  'ClientRegistrySync_GraphApiBaseUrl','ClientRegistrySync_GraphResource',
- 'ClientRegistrySync_ManagedIdentityClientId','IDENTITY_ENDPOINT','IDENTITY_HEADER'
+ 'ClientRegistrySync_ManagedIdentityClientId','IDENTITY_ENDPOINT','IDENTITY_HEADER',
+ 'Ms365_TenantId','Ms365_AuthAppId','Ms365_CertBase64','Ms365_CertPassword'
 )
 $oldSettings=@{}
 foreach($name in $settingNames){$oldSettings[$name]=[Environment]::GetEnvironmentVariable($name)}
@@ -25,16 +26,39 @@ function Set-TestSetting([string]$Name,[string]$Value){
 function Reset-TestScenario([string]$Scenario='dry-create'){
  $global:RegistrySyncScenario=$Scenario
  $global:RegistrySyncCalls=[Collections.Generic.List[object]]::new()
+ $global:RegistrySyncTokenCalls=0
+ $global:RegistrySyncConnected=$false
 }
 function Invoke-RetrySleep { }
 function Start-Sleep {param($Seconds)}
+function Import-Module {
+ [CmdletBinding()]param($Name)
+ if($Name -ne 'PnP.PowerShell'){throw "Unexpected module: $Name"}
+}
+function Connect-PnPOnline {
+ [CmdletBinding()]param($Url,$ClientId,$Tenant,$CertificateBase64Encoded,$CertificatePassword,[switch]$ReturnConnection)
+ if($Url -ne 'https://palaisparc.sharepoint.com/sites/ClientManagement' -or
+    $ClientId -ne 'test-app' -or $Tenant -ne 'test-tenant' -or
+    $CertificateBase64Encoded -ne 'test-certificate' -or
+    ([System.Net.NetworkCredential]::new('',$CertificatePassword)).Password -cne ' test-password ' -or -not $ReturnConnection){
+  throw 'Certificate connection parameters are incorrect'
+ }
+ if($global:RegistrySyncScenario -eq 'certificate-error'){throw 'Mock certificate authentication failure'}
+ $global:RegistrySyncConnected=$true
+ return [pscustomobject]@{Id='test-connection'}
+}
+function Get-PnPAccessToken {
+ [CmdletBinding()]param($ResourceTypeName,$Connection)
+ if($ResourceTypeName -ne 'Graph' -or $Connection.Id -ne 'test-connection'){throw 'Incorrect Graph token connection or resource'}
+ $global:RegistrySyncTokenCalls++
+ if($global:RegistrySyncScenario -eq 'empty-token'){return ''}
+ if($global:RegistrySyncScenario -eq 'refresh-error' -and $global:RegistrySyncTokenCalls -gt 1){throw 'Mock token renewal failure'}
+ return 'mock-graph-token'
+}
 function Invoke-RestMethod {
  [CmdletBinding()]param($Method,$Uri,$Headers,$TimeoutSec,$ContentType,$Body)
  $global:RegistrySyncCalls.Add([pscustomobject]@{Method=$Method;Uri=[string]$Uri;Headers=$Headers;Body=$Body})
- if($Uri -like 'http://identity.mock/*'){
-  if($Headers['X-IDENTITY-HEADER'] -ne 'identity-secret-header'){throw 'Identity header was not passed'}
-  return [pscustomobject]@{access_token='mock-token'}
- }
+ if($Uri -like 'https://graph.mock/*' -and $Headers.Authorization -ne 'Bearer mock-graph-token'){throw 'Graph token was not sent'}
  if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/types'){
   if($global:RegistrySyncScenario -eq 'pagination'){
    if($Uri -match '[?&]page=1&'){return ,@(1..1000|ForEach-Object {[pscustomobject]@{id=$_+100;name="Other $_"}})}
@@ -99,8 +123,10 @@ try{
  Set-TestSetting 'ClientRegistrySync_DryRun' 'true'
  Set-TestSetting 'ClientRegistrySync_CompanyType' 'Client - Managed Support'
  Set-TestSetting 'ClientRegistrySync_GraphApiBaseUrl' 'https://graph.mock/v1.0'
- Set-TestSetting 'IDENTITY_ENDPOINT' 'http://identity.mock/token'
- Set-TestSetting 'IDENTITY_HEADER' 'identity-secret-header'
+ Set-TestSetting 'Ms365_TenantId' 'test-tenant'
+ Set-TestSetting 'Ms365_AuthAppId' 'test-app'
+ Set-TestSetting 'Ms365_CertBase64' 'test-certificate'
+ Set-TestSetting 'Ms365_CertPassword' ' test-password '
 
  Reset-TestScenario
  & $runPath $null 6>$null
@@ -108,7 +134,7 @@ try{
  $cwRequest=@($global:RegistrySyncCalls|Where-Object Uri -like 'https://cw.mock/*')[0]
  Assert-Test 'ConnectWise API host is normalized and versioned' ($cwRequest.Uri -like 'https://cw.mock/v4_6_release/apis/3.0/company/*')
  Assert-Test 'configured ConnectWise API version is sent' ($cwRequest.Headers.Accept -like '*version=2025.1')
- Assert-Test 'system managed identity token is used for Graph' (@($global:RegistrySyncCalls|Where-Object Uri -like 'https://graph.mock/*').Count -eq 1)
+ Assert-Test 'certificate connection obtains a Microsoft Graph token' ($global:RegistrySyncConnected -and $global:RegistrySyncTokenCalls -eq 1 -and @($global:RegistrySyncCalls|Where-Object Uri -like 'https://graph.mock/*').Count -eq 1)
 
  Reset-TestScenario
  Set-TestSetting 'ClientRegistrySync_DryRun' 'false'
@@ -117,6 +143,7 @@ try{
  Assert-Test 'create writes only provisioned registry fields' ((@($global:RegistrySyncPostedFields.fields.Keys|Sort-Object) -join ',') -eq 'ClientName,ConnectWiseCompanyID,ConnectWiseCompanyIdentifier,SyncStatus,Title')
  Assert-Test 'new record remains pending review' ($global:RegistrySyncPostedFields.fields.SyncStatus -eq 'Pending Review')
  Assert-Test 'registry URL uses fixed IDs despite conflicting settings' (@($global:RegistrySyncCalls|Where-Object {$_.Uri -eq $expectedGraphRoot -and $_.Method -eq 'POST'}).Count -eq 1)
+ Assert-Test 'Graph token is refreshed before a write' ($global:RegistrySyncTokenCalls -eq 2)
 
  Reset-TestScenario 'pagination'
  & $runPath $null 6>$null
@@ -142,6 +169,19 @@ try{
   $failed=$false
   try{& $runPath $null 6>$null 2>$null}catch{$failed=$true}
   Assert-Test "$scenario fails without synchronizing the company" ($failed -and @($global:RegistrySyncCalls|Where-Object { $_.Method -in @('POST','PATCH') -or $_.Uri -like '*typeAssociations*' }).Count -eq 0)
+ }
+
+ Set-TestSetting 'Ms365_CertBase64' $null
+ Reset-TestScenario
+ $failed=$false
+ try{& $runPath $null 6>$null 2>$null}catch{$failed=$true}
+ Assert-Test 'missing certificate fails before connecting or calling APIs' ($failed -and -not $global:RegistrySyncConnected -and $global:RegistrySyncCalls.Count -eq 0)
+ Set-TestSetting 'Ms365_CertBase64' 'test-certificate'
+ foreach($scenario in @('certificate-error','empty-token','refresh-error')){
+  Reset-TestScenario $scenario
+  $failed=$false
+  try{& $runPath $null 6>$null 2>$null}catch{$failed=$true}
+  Assert-Test "$scenario fails without registry writes" ($failed -and @($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
  }
 
  foreach($name in @('ConnectWisePsa_ApiBaseUrl','ConnectWisePsa_ApiCompanyId','ConnectWisePsa_ApiPublicKey','ConnectWisePsa_ApiPrivateKey','ConnectWisePsa_ApiClientId','ConnectWisePsa_ApiVersion','SharePoint_SiteId','SharePoint_ClientRegistryListId','ClientRegistrySync_DryRun','ClientRegistrySync_CompanyType','ClientRegistrySync_GraphApiBaseUrl')){
@@ -173,6 +213,8 @@ finally{
  foreach($name in $settingNames){[Environment]::SetEnvironmentVariable($name,$oldSettings[$name])}
  Remove-Variable RegistrySyncScenario -Scope Global -ErrorAction SilentlyContinue
  Remove-Variable RegistrySyncCalls -Scope Global -ErrorAction SilentlyContinue
+ Remove-Variable RegistrySyncTokenCalls -Scope Global -ErrorAction SilentlyContinue
+ Remove-Variable RegistrySyncConnected -Scope Global -ErrorAction SilentlyContinue
  Remove-Variable RegistrySyncPostedFields -Scope Global -ErrorAction SilentlyContinue
  Remove-Variable RegistrySyncPatchedFields -Scope Global -ErrorAction SilentlyContinue
 }
