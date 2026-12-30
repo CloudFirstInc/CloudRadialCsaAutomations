@@ -1,0 +1,139 @@
+#requires -Version 7.2
+# Run with: pwsh -NoProfile -File .\ClientRegistrySync\Test-Harness.ps1
+$ErrorActionPreference='Stop'
+$runPath=Join-Path $PSScriptRoot 'run.ps1'
+$expectedGraphRoot='https://graph.mock/v1.0/sites/palaisparc.sharepoint.com,09ea010c-b09f-43bc-9e3d-c639dbb567ff,d0fcfb5e-2b02-4669-b6a9-a48d70096441/lists/aa1a4f9e-0b4d-425a-9b38-bbde809b2a0a/items'
+$settingNames=@(
+ 'ConnectWisePsa_ApiBaseUrl','ConnectWisePsa_ApiCompanyId','ConnectWisePsa_ApiPublicKey',
+ 'ConnectWisePsa_ApiPrivateKey','ConnectWisePsa_ApiClientId','ConnectWisePsa_ApiVersion',
+ 'CW_BASE_URL','CW_COMPANY_ID','CW_PUBLIC_KEY','CW_PRIVATE_KEY','CW_CLIENT_ID',
+ 'SharePoint_SiteId','SharePoint_ClientRegistryListId','GRAPH_SITE_ID','GRAPH_REGISTRY_LIST_ID',
+ 'ClientRegistrySync_DryRun','SYNC_DRY_RUN','ClientRegistrySync_CompanyType','CW_TARGET_TYPE',
+ 'ClientRegistrySync_GraphApiBaseUrl','ClientRegistrySync_GraphResource',
+ 'ClientRegistrySync_ManagedIdentityClientId','IDENTITY_ENDPOINT','IDENTITY_HEADER'
+)
+$oldSettings=@{}
+foreach($name in $settingNames){$oldSettings[$name]=[Environment]::GetEnvironmentVariable($name)}
+
+function Assert-Test([string]$Name,[bool]$Condition){
+ if(-not $Condition){throw "FAIL: $Name"}
+ Write-Host "PASS: $Name"
+}
+function Set-TestSetting([string]$Name,[string]$Value){
+ [Environment]::SetEnvironmentVariable($Name,$Value)
+}
+function Reset-TestScenario([string]$Scenario='dry-create'){
+ $global:RegistrySyncScenario=$Scenario
+ $global:RegistrySyncCalls=[Collections.Generic.List[object]]::new()
+}
+function Invoke-RetrySleep { }
+function Start-Sleep {param($Seconds)}
+function Invoke-RestMethod {
+ [CmdletBinding()]param($Method,$Uri,$Headers,$TimeoutSec,$ContentType,$Body)
+ $global:RegistrySyncCalls.Add([pscustomobject]@{Method=$Method;Uri=[string]$Uri;Headers=$Headers;Body=$Body})
+ if($Uri -like 'http://identity.mock/*'){
+  if($Headers['X-IDENTITY-HEADER'] -ne 'identity-secret-header'){throw 'Identity header was not passed'}
+  return [pscustomobject]@{access_token='mock-token'}
+ }
+ if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/types'){
+  if($Uri -match 'page=1'){return @([pscustomobject]@{id=10;name='Client - Managed Support'})}
+  return @()
+ }
+ if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies\?'){
+  if($Uri -match 'page=1'){return @([pscustomobject]@{id=42;name='Example Client';identifier='example';status=[pscustomobject]@{name='Active'}})}
+  return @()
+ }
+ if($Uri -match '^https://cw\.mock/v4_6_release/apis/3\.0/company/companies/42/typeAssociations'){
+  return @([pscustomobject]@{type=[pscustomobject]@{id=10}})
+ }
+ if(([string]$Uri).StartsWith("$expectedGraphRoot`?")){
+  if($global:RegistrySyncScenario -eq 'update'){
+   return [pscustomobject]@{value=@([pscustomobject]@{
+    id='7';fields=[pscustomobject]@{
+     Title='Old Name';ConnectWiseCompanyID='42';ClientName='Old Name';ConnectWiseCompanyIdentifier='old-id'
+    }
+   })}
+  }
+  return [pscustomobject]@{value=@()}
+ }
+ if($Uri -eq $expectedGraphRoot -and $Method -eq 'POST'){
+  $global:RegistrySyncPostedFields=$Body|ConvertFrom-Json -AsHashtable
+  return [pscustomobject]@{id='8'}
+ }
+ if($Uri -eq "$expectedGraphRoot/7/fields" -and $Method -eq 'PATCH'){
+  $global:RegistrySyncPatchedFields=$Body|ConvertFrom-Json -AsHashtable
+  return [pscustomobject]@{}
+ }
+ throw "Unexpected mocked request: $Method $Uri"
+}
+
+try{
+ foreach($name in $settingNames){Set-TestSetting $name $null}
+ Set-TestSetting 'ConnectWisePsa_ApiBaseUrl' 'https://cw.mock'
+ Set-TestSetting 'ConnectWisePsa_ApiCompanyId' 'company'
+ Set-TestSetting 'ConnectWisePsa_ApiPublicKey' 'public'
+ Set-TestSetting 'ConnectWisePsa_ApiPrivateKey' 'private'
+ Set-TestSetting 'ConnectWisePsa_ApiClientId' 'api-client'
+ Set-TestSetting 'ConnectWisePsa_ApiVersion' '2025.1'
+ Set-TestSetting 'SharePoint_SiteId' 'wrong-site'
+ Set-TestSetting 'SharePoint_ClientRegistryListId' 'wrong-list'
+ Set-TestSetting 'GRAPH_SITE_ID' 'wrong-legacy-site'
+ Set-TestSetting 'GRAPH_REGISTRY_LIST_ID' 'wrong-legacy-list'
+ Set-TestSetting 'ClientRegistrySync_DryRun' 'true'
+ Set-TestSetting 'ClientRegistrySync_CompanyType' 'Client - Managed Support'
+ Set-TestSetting 'ClientRegistrySync_GraphApiBaseUrl' 'https://graph.mock/v1.0'
+ Set-TestSetting 'IDENTITY_ENDPOINT' 'http://identity.mock/token'
+ Set-TestSetting 'IDENTITY_HEADER' 'identity-secret-header'
+
+ Reset-TestScenario
+ & $runPath $null 6>$null
+ Assert-Test 'canonical environment names produce a dry run' (@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ $cwRequest=@($global:RegistrySyncCalls|Where-Object Uri -like 'https://cw.mock/*')[0]
+ Assert-Test 'ConnectWise API host is normalized and versioned' ($cwRequest.Uri -like 'https://cw.mock/v4_6_release/apis/3.0/company/*')
+ Assert-Test 'configured ConnectWise API version is sent' ($cwRequest.Headers.Accept -like '*version=2025.1')
+ Assert-Test 'system managed identity token is used for Graph' (@($global:RegistrySyncCalls|Where-Object Uri -like 'https://graph.mock/*').Count -eq 1)
+
+ Reset-TestScenario
+ Set-TestSetting 'ClientRegistrySync_DryRun' 'false'
+ & $runPath $null 6>$null
+ Assert-Test 'explicit false permits a registry create' ($global:RegistrySyncPostedFields.fields.ConnectWiseCompanyID -eq '42')
+ Assert-Test 'create writes only provisioned registry fields' ((@($global:RegistrySyncPostedFields.fields.Keys|Sort-Object) -join ',') -eq 'ClientName,ConnectWiseCompanyID,ConnectWiseCompanyIdentifier,SyncStatus,Title')
+ Assert-Test 'new record remains pending review' ($global:RegistrySyncPostedFields.fields.SyncStatus -eq 'Pending Review')
+ Assert-Test 'registry URL uses fixed IDs despite conflicting settings' (@($global:RegistrySyncCalls|Where-Object {$_.Uri -eq $expectedGraphRoot -and $_.Method -eq 'POST'}).Count -eq 1)
+
+ Reset-TestScenario 'update'
+ & $runPath $null 6>$null
+ Assert-Test 'update changes company name and identifier only' ((@($global:RegistrySyncPatchedFields.Keys|Sort-Object) -join ',') -eq 'ClientName,ConnectWiseCompanyIdentifier,Title')
+
+ foreach($name in @('ConnectWisePsa_ApiBaseUrl','ConnectWisePsa_ApiCompanyId','ConnectWisePsa_ApiPublicKey','ConnectWisePsa_ApiPrivateKey','ConnectWisePsa_ApiClientId','ConnectWisePsa_ApiVersion','SharePoint_SiteId','SharePoint_ClientRegistryListId','ClientRegistrySync_DryRun','ClientRegistrySync_CompanyType','ClientRegistrySync_GraphApiBaseUrl')){
+  Set-TestSetting $name $null
+ }
+ Set-TestSetting 'CW_BASE_URL' 'https://cw.mock/v4_6_release/apis/3.0'
+ Set-TestSetting 'CW_COMPANY_ID' 'company'
+ Set-TestSetting 'CW_PUBLIC_KEY' 'public'
+ Set-TestSetting 'CW_PRIVATE_KEY' 'private'
+ Set-TestSetting 'CW_CLIENT_ID' 'api-client'
+ Set-TestSetting 'GRAPH_SITE_ID' 'wrong-legacy-site'
+ Set-TestSetting 'GRAPH_REGISTRY_LIST_ID' 'wrong-legacy-list'
+ Set-TestSetting 'SYNC_DRY_RUN' 'true'
+ Set-TestSetting 'CW_TARGET_TYPE' 'Client - Managed Support'
+ Set-TestSetting 'ClientRegistrySync_GraphApiBaseUrl' 'https://graph.mock/v1.0'
+ Reset-TestScenario
+ & $runPath $null 6>$null
+ Assert-Test 'legacy README settings remain supported' (@($global:RegistrySyncCalls|Where-Object Method -in @('POST','PATCH')).Count -eq 0)
+ $cwCalls=@($global:RegistrySyncCalls|Where-Object Uri -like 'https://cw.mock/*')
+ Assert-Test 'full legacy ConnectWise API base is not duplicated' ($cwCalls[0].Uri -like 'https://cw.mock/v4_6_release/apis/3.0/company/*' -and $cwCalls[0].Uri -notlike '*/v4_6_release/apis/3.0/v4_6_release/*')
+
+ Set-TestSetting 'ConnectWisePsa_ApiBaseUrl' 'http://insecure.mock'
+ Reset-TestScenario
+ $failed=$false
+ try{& $runPath $null 6>$null}catch{$failed=$true}
+ Assert-Test 'non-HTTPS ConnectWise configuration is rejected' ($failed -and $global:RegistrySyncCalls.Count -eq 0)
+}
+finally{
+ foreach($name in $settingNames){[Environment]::SetEnvironmentVariable($name,$oldSettings[$name])}
+ Remove-Variable RegistrySyncScenario -Scope Global -ErrorAction SilentlyContinue
+ Remove-Variable RegistrySyncCalls -Scope Global -ErrorAction SilentlyContinue
+ Remove-Variable RegistrySyncPostedFields -Scope Global -ErrorAction SilentlyContinue
+ Remove-Variable RegistrySyncPatchedFields -Scope Global -ErrorAction SilentlyContinue
+}

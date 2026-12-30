@@ -1,9 +1,23 @@
 param($Timer)
 $ErrorActionPreference='Stop'
-$started=[DateTime]::UtcNow
-$dry=($env:SYNC_DRY_RUN -ne 'false')
+$drySetting=[Environment]::GetEnvironmentVariable('ClientRegistrySync_DryRun')
+if ([string]::IsNullOrWhiteSpace($drySetting)) {$drySetting=[Environment]::GetEnvironmentVariable('SYNC_DRY_RUN')}
+$dry=($drySetting -notmatch '^(?i:false|0|no)$')
 $metrics=[ordered]@{Scanned=0;Eligible=0;Created=0;Updated=0;Unchanged=0;Skipped=0;Errors=0;DryRun=$dry}
-function Require([string]$name){$v=[Environment]::GetEnvironmentVariable($name);if([string]::IsNullOrWhiteSpace($v)){throw "Missing setting $name"};return $v}
+function Get-Setting([string]$Name,[string]$LegacyName,[string]$Default=$null){
+ $value=[Environment]::GetEnvironmentVariable($Name)
+ if([string]::IsNullOrWhiteSpace($value) -and $LegacyName){$value=[Environment]::GetEnvironmentVariable($LegacyName)}
+ if([string]::IsNullOrWhiteSpace($value)){$value=$Default}
+ return $value
+}
+function Require([string]$name,[string]$legacyName=$null){
+ $v=Get-Setting $name $legacyName
+ if([string]::IsNullOrWhiteSpace($v)){
+  if($legacyName){throw "Missing setting $name (legacy alias: $legacyName)"}
+  throw "Missing setting $name"
+ }
+ return $v.Trim()
+}
 function Api([string]$Method,[string]$Url,[hashtable]$Headers,[object]$Body=$null){
  $params=@{Method=$Method;Uri=$Url;Headers=$Headers;ErrorAction='Stop';TimeoutSec=90}
  if($null -ne $Body){$params.ContentType='application/json';$params.Body=($Body|ConvertTo-Json -Depth 15 -Compress)}
@@ -11,47 +25,73 @@ function Api([string]$Method,[string]$Url,[hashtable]$Headers,[object]$Body=$nul
   try{return Invoke-RestMethod @params}
   catch{
    $status=0;try{$status=[int]$_.Exception.Response.StatusCode}catch{}
-   if(($status -notin @(429,500,502,503,504)) -or $attempt -eq 4){throw}
+   if(($status -notin @(408,429,500,502,503,504)) -or $attempt -eq 4){throw}
    Start-Sleep -Seconds ([Math]::Min(30,[Math]::Pow(2,$attempt+1)))
   }
  }
 }
 function GraphToken {
  $endpoint=Require 'IDENTITY_ENDPOINT';$header=Require 'IDENTITY_HEADER'
- $uri="$endpoint" + $(if($endpoint.Contains('?')){'&'}else{'?'}) + 'resource=https%3A%2F%2Fgraph.microsoft.com%2F&api-version=2019-08-01'
+ $resource=Get-Setting 'ClientRegistrySync_GraphResource' $null 'https://graph.microsoft.com/'
+ $uri="$endpoint" + $(if($endpoint.Contains('?')){'&'}else{'?'}) + 'resource=' + [Uri]::EscapeDataString($resource) + '&api-version=2019-08-01'
+ $managedIdentityClientId=Get-Setting 'ClientRegistrySync_ManagedIdentityClientId' $null
+ if($managedIdentityClientId){$uri+='&client_id='+[Uri]::EscapeDataString($managedIdentityClientId)}
  $result=Invoke-RestMethod -Method Get -Uri $uri -Headers @{'X-IDENTITY-HEADER'=$header} -TimeoutSec 30
- return $result.access_token
+ if([string]::IsNullOrWhiteSpace([string]$result.access_token)){throw 'Managed identity endpoint returned no access token.'}
+ return [string]$result.access_token
 }
 try{
- $cwBase=(Require 'CW_BASE_URL').TrimEnd('/')
- if($cwBase -notmatch '^https://'){throw 'CW_BASE_URL must be HTTPS'}
- $company=Require 'CW_COMPANY_ID';$pub=Require 'CW_PUBLIC_KEY';$priv=Require 'CW_PRIVATE_KEY';$client=Require 'CW_CLIENT_ID'
- $siteId=Require 'GRAPH_SITE_ID';$listId=Require 'GRAPH_REGISTRY_LIST_ID'
- $typeName=if($env:CW_TARGET_TYPE){$env:CW_TARGET_TYPE}else{'Client - Managed Support'}
+ $cwBase=(Require 'ConnectWisePsa_ApiBaseUrl' 'CW_BASE_URL').TrimEnd('/')
+ $cwUri=$null
+ if(-not [Uri]::TryCreate($cwBase,[UriKind]::Absolute,[ref]$cwUri) -or $cwUri.Scheme -ne 'https' -or
+    -not [string]::IsNullOrWhiteSpace($cwUri.UserInfo) -or -not [string]::IsNullOrWhiteSpace($cwUri.Query) -or
+    -not [string]::IsNullOrWhiteSpace($cwUri.Fragment)){
+  throw 'ConnectWisePsa_ApiBaseUrl must be a valid HTTPS URL without credentials, query, or fragment.'
+ }
+ if($cwUri.AbsolutePath.TrimEnd('/') -eq ''){
+  $cwBase=$cwBase+'/v4_6_release/apis/3.0'
+ }elseif($cwUri.AbsolutePath.TrimEnd('/') -ne '/v4_6_release/apis/3.0'){
+  throw 'ConnectWisePsa_ApiBaseUrl must be the HTTPS API host or end in /v4_6_release/apis/3.0.'
+ }
+ $company=Require 'ConnectWisePsa_ApiCompanyId' 'CW_COMPANY_ID'
+ $pub=Require 'ConnectWisePsa_ApiPublicKey' 'CW_PUBLIC_KEY'
+ $priv=Require 'ConnectWisePsa_ApiPrivateKey' 'CW_PRIVATE_KEY'
+ $client=Require 'ConnectWisePsa_ApiClientId' 'CW_CLIENT_ID'
+ $apiVersion=Get-Setting 'ConnectWisePsa_ApiVersion' $null '2022.1'
+ $graphBase=(Get-Setting 'ClientRegistrySync_GraphApiBaseUrl' $null 'https://graph.microsoft.com/v1.0').TrimEnd('/')
+ $graphUri=$null
+ if(-not [Uri]::TryCreate($graphBase,[UriKind]::Absolute,[ref]$graphUri) -or $graphUri.Scheme -ne 'https' -or
+    -not [string]::IsNullOrWhiteSpace($graphUri.Query) -or -not [string]::IsNullOrWhiteSpace($graphUri.Fragment)){
+  throw 'ClientRegistrySync_GraphApiBaseUrl must be a valid HTTPS URL without query or fragment.'
+ }
+ $siteId='palaisparc.sharepoint.com,09ea010c-b09f-43bc-9e3d-c639dbb567ff,d0fcfb5e-2b02-4669-b6a9-a48d70096441'
+ $listId='aa1a4f9e-0b4d-425a-9b38-bbde809b2a0a'
+ $typeName=(Get-Setting 'ClientRegistrySync_CompanyType' 'CW_TARGET_TYPE' 'Client - Managed Support').Trim()
  $basic=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("$($company)+$($pub):$priv"))
- $cwHeaders=@{Authorization="Basic $basic";clientId=$client;Accept='application/json'}
+ $cwHeaders=@{Authorization="Basic $basic";clientId=$client;Accept="application/vnd.connectwise.com+json; version=$apiVersion"}
  $graphHeaders=@{Authorization="Bearer $(GraphToken)";Accept='application/json'}
- $cwRoot="$cwBase/v4_6_release/apis/3.0/company"
+ $cwRoot="$cwBase/company"
  # Retrieve the type ID by exact name. Never assume a numeric type ID.
  $types=@();$page=1
  do{
-  $batch=@(Api 'GET' "$cwRoot/companies/types?page=$page&pageSize=1000" $cwHeaders)
+  $batch=@(Api 'GET' "$cwRoot/companies/types?orderBy=id asc&page=$page&pageSize=1000" $cwHeaders)
   $types+=@($batch|Where-Object { $null -ne $_.id });$page++
- }while($batch.Count -eq 1000 -and $page -le 100)
+  if($page -gt 100 -and $batch.Count -eq 1000){throw 'Company type pagination exceeded 100 pages; aborting to avoid incomplete sync'}
+ }while($batch.Count -eq 1000)
  $matches=@($types|Where-Object {$_.name -eq $typeName})
  if($matches.Count -ne 1){throw "Expected one company type named '$typeName', found $($matches.Count)."}
  $typeId=[int]$matches[0].id
  # Full reconciliation: avoids missing companies when modified-time filters vary by PSA version.
  $companies=@();$page=1
  do{
-  $batch=@(Api 'GET' "$cwRoot/companies?page=$page&pageSize=1000" $cwHeaders)
+  $batch=@(Api 'GET' "$cwRoot/companies?orderBy=id asc&page=$page&pageSize=1000" $cwHeaders)
   $companies+=@($batch|Where-Object {$null -ne $_.id});$page++
   if($page -gt 100){throw 'Company pagination exceeded 100 pages; aborting to avoid incomplete sync'}
  }while($batch.Count -eq 1000)
  $metrics.Scanned=$companies.Count
  # Read existing SharePoint records once; detect duplicate IDs before writing.
- $graphRoot="https://graph.microsoft.com/v1.0/sites/$siteId/lists/$listId/items"
- $existing=@{};$next="$graphRoot`?`$expand=fields(`$select=Title,ConnectWiseCompanyID,ClientName,ConnectWiseCompanyIdentifier,ClientStatus,SyncStatus)&`$top=200"
+ $graphRoot="$graphBase/sites/$siteId/lists/$listId/items"
+ $existing=@{};$next="$graphRoot`?`$expand=fields(`$select=Title,ConnectWiseCompanyID,ClientName,ConnectWiseCompanyIdentifier,SyncStatus)&`$top=200"
  while($next){
   $result=Api 'GET' $next $graphHeaders
   foreach($item in @($result.value)){
@@ -87,6 +127,7 @@ try{
     $metrics.Updated++
    }else{
     if($dry){Write-Host "DRYRUN create company $key ($name)";continue}
+    # These fields are provisioned on the Client Registry list.
     $desired.SyncStatus='Pending Review'
     $graphHeaders.Authorization="Bearer $(GraphToken)"
     Api 'POST' $graphRoot $graphHeaders @{fields=$desired} | Out-Null

@@ -1,0 +1,55 @@
+# Client Registry Sync
+
+Timer-triggered Azure Functions v4 PowerShell function. The timer schedule is configured
+in `function.json` and runs every 30 minutes (UTC).
+
+## App settings
+
+Use Azure Function App application settings for production. Do not put credentials in
+source control or commit a `local.settings.json` containing secrets.
+
+| Setting | Required | Description |
+| --- | --- | --- |
+| `AzureWebJobsStorage` | Yes | Secure timer-trigger storage configuration. |
+| `FUNCTIONS_WORKER_RUNTIME` | Yes | Set to `powershell`. |
+| `FUNCTIONS_EXTENSION_VERSION` | Yes | Set to `~4`. |
+| `ConnectWisePsa_ApiBaseUrl` | Yes | HTTPS ConnectWise host or full `/v4_6_release/apis/3.0` API base. Legacy alias: `CW_BASE_URL`. |
+| `ConnectWisePsa_ApiCompanyId` | Yes | ConnectWise integrator company. Legacy alias: `CW_COMPANY_ID`. |
+| `ConnectWisePsa_ApiPublicKey` | Yes | ConnectWise public key; store as a Key Vault reference. Legacy alias: `CW_PUBLIC_KEY`. |
+| `ConnectWisePsa_ApiPrivateKey` | Yes | ConnectWise private key; store as a Key Vault reference. Legacy alias: `CW_PRIVATE_KEY`. |
+| `ConnectWisePsa_ApiClientId` | Yes | ConnectWise API client ID. Legacy alias: `CW_CLIENT_ID`. |
+| `ClientRegistrySync_DryRun` | No | Defaults to dry run. Set explicitly to `false` to permit Graph writes. Legacy alias: `SYNC_DRY_RUN`. |
+| `ClientRegistrySync_CompanyType` | No | Exact ConnectWise company type name. Defaults to `Client - Managed Support`. Legacy alias: `CW_TARGET_TYPE`. |
+| `ConnectWisePsa_ApiVersion` | No | ConnectWise REST API version used in `Accept`; defaults to `2022.1`. |
+| `ClientRegistrySync_GraphApiBaseUrl` | No | Graph API base URL; defaults to `https://graph.microsoft.com/v1.0`. |
+| `ClientRegistrySync_GraphResource` | No | Managed-identity token resource; defaults to `https://graph.microsoft.com/`. |
+| `ClientRegistrySync_ManagedIdentityClientId` | No | Client ID for a user-assigned managed identity. Leave unset for the system-assigned identity. |
+
+The function requires `IDENTITY_ENDPOINT` and `IDENTITY_HEADER`, supplied by the Azure
+managed-identity runtime. Enable the Function App's managed identity and grant it
+Microsoft Graph application permission `Sites.Selected`, then explicitly grant write
+access on the target site.
+
+The Client Management site ID and Client Registry list ID are hard-coded in `run.ps1`.
+`SharePoint_SiteId`, `SharePoint_ClientRegistryListId`, `GRAPH_SITE_ID`, and
+`GRAPH_REGISTRY_LIST_ID` do not override this function's target.
+
+## Behavior
+
+- Resolves the company type by exact name, then reconciles all ConnectWise companies and
+  confirms membership through each company's type-association endpoint.
+- Uses the numeric ConnectWise company ID as the SharePoint `ConnectWiseCompanyID` key.
+- Creates records with `SyncStatus=Pending Review`; updates only the company name and
+  identifier. It does not overwrite `ClientStatus` or other approval-controlled fields.
+- Never deletes records or changes agreements, entitlements, owners, or provisioning.
+- Dry-run is the safe default. Only an explicit false setting enables create/update calls.
+- A full company scan runs every 30 minutes. Confirm the ConnectWise company type and
+  association response shape in the target tenant before enabling writes.
+
+The Client Registry list must contain `ConnectWiseCompanyID`, `ClientName`,
+`ConnectWiseCompanyIdentifier`, and `SyncStatus` fields. The parent deployment script
+provisions these fields. Re-run its preview and deployment if the list was created before
+these integration fields were added.
+
+Configure Azure Monitor alerts for failed function invocations. Logs include counts and
+record IDs but never API keys or access tokens.
